@@ -1,12 +1,12 @@
 [submodule "openpi"]
 	path = openpi
-	url = https://github.com/shreyas-kowshik/openpi.git
-	branch = midas
+	url = https://github.com/Altriaex/openpi.git
+	branch = feat/robocasa-grouped-rl-updates
 [submodule "LIBERO-PRO"]
 	path = LIBERO-PRO
 	url = https://github.com/shreyas-kowshik/LIBERO-PRO.git
 	branch = midas
 [submodule "robocasa"]
 	path = robocasa
-	url = https://github.com/shreyas-kowshik/robocasa.git
-	branch = midas
+	url = https://github.com/Altriaex/robocasa.git
+	branch = feat/robocasa-grouped-rl-updates
