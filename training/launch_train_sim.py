@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import multiprocessing
 
 from midas.utils.launch_util import parse_training_args
 
@@ -78,6 +79,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--keep_checkpoint_interval", default=None, type=int)
     parser.add_argument("--batch_size", default=16, type=int)
     parser.add_argument("--max_steps", default=1_000_000, type=int)
+    parser.add_argument(
+        "--robocasa_max_online_chunks",
+        type=int,
+        help="Stop after the vector batch that reaches this many online action chunks.",
+    )
     parser.add_argument("--start_online_updates", default=1000, type=int)
     parser.add_argument("--multi_grad_step", default=1, type=int)
     parser.add_argument("--num_online_gradsteps_batch", default=-1, type=int)
@@ -159,7 +165,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--suite_manifest", default=None)
     parser.add_argument("--robocasa_env_name", default="")
+    parser.add_argument("--robocasa_num_envs", type=int, default=0)
+    parser.add_argument("--robocasa_group_updates", action="store_true")
     parser.add_argument("--robocasa_split", default="target")
+    parser.add_argument(
+        "--robocasa_eval_reset_config",
+        default=None,
+        help="OpenPI task configuration supplying the shared RoboCasa evaluation reset distribution.",
+    )
+    parser.add_argument(
+        "--robocasa_eval_official_policy",
+        action="store_true",
+        help="Load the fixed official RoboCasa policy and checkpoint normalization during base-only evaluation.",
+    )
     parser.add_argument("--robocasa_horizon_scale", default=1.5, type=float)
     parser.add_argument("--robocasa_horizon_cap", default=0, type=int)
     parser.add_argument("--robocasa_use_right_view", default=0, type=int)
@@ -264,10 +282,41 @@ def parse_args(argv: list[str] | None = None):
         parser.error("--pi_05_ckpt_dir is required for LIBERO and RoboCasa")
     if variant.env == "robocasa" and not variant.robocasa_env_name:
         parser.error("--robocasa_env_name is required for RoboCasa")
+    if variant.robocasa_num_envs:
+        if variant.env != "robocasa" or variant.eval_only or variant.robocasa_num_envs < 2:
+            parser.error("--robocasa_num_envs requires at least two online RoboCasa workers")
+        if not (
+            0 < variant.query_freq == variant.chunk_len
+            and variant.requery_base_policy and variant.predict_a_exec and variant.use_vlm_embedding
+            and not variant.actor_pop_base_actions and not variant.vlm_base_config
+            and variant.reward_type == "sparse"
+        ):
+            parser.error("Vector RoboCasa requires the paper rollout: fresh action chunks, VLM features, predict_a_exec and sparse rewards")
+    if variant.robocasa_group_updates and not variant.robocasa_num_envs:
+        parser.error("Grouped updates require vector RoboCasa training")
+    if variant.robocasa_group_updates and (
+        min(variant.num_critic_updates, variant.num_actor_updates, variant.eval_interval) < 1
+        or (
+            variant.bc_warmup_steps > 0
+            and min(variant.bc_warmup_num_critic_updates, variant.bc_warmup_num_actor_updates) < 1
+        )
+    ):
+        parser.error("Grouped updates require positive update counts and evaluation interval")
+    if variant.robocasa_max_online_chunks is not None:
+        if not variant.robocasa_num_envs:
+            parser.error("--robocasa_max_online_chunks requires vector RoboCasa training")
+        if variant.robocasa_max_online_chunks <= 0:
+            parser.error("--robocasa_max_online_chunks must be positive")
     if variant.eval_only and not variant.eval_base_only and not variant.restore_checkpoint_path:
         parser.error("--restore_checkpoint_path is required with --eval_only")
     if variant.eval_episodes <= 0:
         parser.error("--eval_episodes/--num_evals must be greater than zero")
+    if variant.robocasa_eval_reset_config and (variant.env != "robocasa" or not variant.eval_only):
+        parser.error("--robocasa_eval_reset_config requires RoboCasa evaluation")
+    if variant.robocasa_eval_official_policy and (
+        variant.env != "robocasa" or not variant.eval_base_only
+    ):
+        parser.error("--robocasa_eval_official_policy requires base-only RoboCasa evaluation")
     if variant.pos_perturb_radius < 0:
         parser.error("--pos_perturb_radius cannot be negative")
     if variant.pos_perturb_radius and variant.env != "libero":
@@ -296,6 +345,8 @@ def parse_args(argv: list[str] | None = None):
 
 def main(argv: list[str] | None = None) -> None:
     variant = parse_args(argv)
+    if variant.robocasa_num_envs:
+        multiprocessing.set_start_method("spawn")
     from training.train_sim import main_residual
 
     main_residual(variant)

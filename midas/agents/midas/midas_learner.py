@@ -723,17 +723,26 @@ class MidasLearner(Agent):
     # Update methods
     # ============================================================
 
-    def update_critic(self, batch: FrozenDict) -> Dict[str, float]:
-        """Perform a single critic TD update."""
-        new_rng, new_critic, new_target_critic, critic_info = _update_critic_jit(
-            self._rng,
-            self._actor,
-            self._critic,
-            self._target_critic_params,
+    def replicate_training_state(self, sharding):
+        """Place learner state on the same devices as the sharded replay batch."""
+        self._actor = jax.device_put(self._actor, sharding)
+        self._critic = jax.device_put(self._critic, sharding)
+        self._target_critic_params = jax.device_put(self._target_critic_params, sharding)
+        self._rng = jax.device_put(self._rng, sharding)
+        self._residual_alpha = jax.device_put(self._residual_alpha, sharding)
+        if self._a_star_delta_clip_norm is not None:
+            self._a_star_delta_clip_norm = jax.device_put(self._a_star_delta_clip_norm, sharding)
+
+    def _critic_step(self, rng, actor, critic, target, batch, alpha):
+        return _update_critic_jit(
+            rng,
+            actor,
+            critic,
+            target,
             batch,
             self.discount,
             self.tau,
-            self._residual_alpha,
+            alpha,
             self.critic_reduction,
             self.color_jitter,
             self.aug_next,
@@ -747,19 +756,14 @@ class MidasLearner(Agent):
             self.actor_arch == 'mip',
             self.critic_arch == 'mip_ensemble',
         )
-        self._rng = new_rng
-        self._critic = new_critic
-        self._target_critic_params = new_target_critic
-        return critic_info
 
-    def update_actor(self, batch: FrozenDict) -> Dict[str, float]:
-        """Perform a single MIDAS actor update (Best-of-N + Grad-Q + BC distill)."""
-        new_rng, new_actor, actor_info = _update_actor_midas_jit(
-            self._rng,
-            self._actor,
-            self._critic,
+    def _actor_step(self, rng, actor, critic, batch, alpha, clip_norm):
+        return _update_actor_midas_jit(
+            rng,
+            actor,
+            critic,
             batch,
-            self._residual_alpha,
+            alpha,
             self.color_jitter,
             self.num_cameras,
             self.query_frequency,
@@ -779,17 +783,13 @@ class MidasLearner(Agent):
             b_o_n=self.b_o_n,
             grad_a_q=self.grad_a_q,
             use_trust_region=self.midas_use_trust_region,
-            a_star_delta_clip_norm=self._a_star_delta_clip_norm,
+            a_star_delta_clip_norm=clip_norm,
         )
-        self._rng = new_rng
-        self._actor = new_actor
-        return actor_info
 
-    def update_actor_bc(self, batch: FrozenDict) -> Dict[str, float]:
-        """Perform a single BC warmup actor update."""
-        new_rng, new_actor, actor_info = _update_actor_bc_jit(
-            self._rng,
-            self._actor,
+    def _actor_bc_step(self, rng, actor, batch):
+        return _update_actor_bc_jit(
+            rng,
+            actor,
             batch,
             self.color_jitter,
             self.num_cameras,
@@ -799,9 +799,63 @@ class MidasLearner(Agent):
             self.freeze_vision_encoder,
             self.actor_arch == 'mip',
         )
-        self._rng = new_rng
-        self._actor = new_actor
-        return actor_info
+
+    def update_critic(self, batch: FrozenDict) -> Dict[str, float]:
+        self._rng, self._critic, self._target_critic_params, info = self._critic_step(
+            self._rng, self._actor, self._critic, self._target_critic_params, batch, self._residual_alpha
+        )
+        return info
+
+    def update_actor(self, batch: FrozenDict) -> Dict[str, float]:
+        self._rng, self._actor, info = self._actor_step(
+            self._rng, self._actor, self._critic, batch, self._residual_alpha, self._a_star_delta_clip_norm
+        )
+        return info
+
+    def update_actor_bc(self, batch: FrozenDict) -> Dict[str, float]:
+        self._rng, self._actor, info = self._actor_bc_step(self._rng, self._actor, batch)
+        return info
+
+    @functools.partial(jax.jit, static_argnames=("self", "in_bc_warmup"))
+    def _update_rollout_jit(self, state, batches, alpha, clip_norm, *, in_bc_warmup):
+        def update_chunk(state, chunk_batches):
+            rng, actor, critic, target = state
+            critic_batches, actor_batches = chunk_batches
+
+            def critic_update(carry, batch):
+                rng, critic, target = carry
+                rng, critic, target, info = self._critic_step(rng, actor, critic, target, batch, alpha)
+                return (rng, critic, target), info
+
+            (rng, critic, target), critic_info = jax.lax.scan(
+                critic_update, (rng, critic, target), critic_batches
+            )
+
+            def actor_update(carry, batch):
+                rng, actor = carry
+                if in_bc_warmup:
+                    rng, actor, info = self._actor_bc_step(rng, actor, batch)
+                else:
+                    rng, actor, info = self._actor_step(rng, actor, critic, batch, alpha, clip_norm)
+                return (rng, actor), info
+
+            (rng, actor), actor_info = jax.lax.scan(actor_update, (rng, actor), actor_batches)
+            metrics = jax.tree.map(lambda values: values[-1], (critic_info, actor_info))
+            return (rng, actor, critic, target), metrics
+
+        return jax.lax.scan(update_chunk, state, batches)
+
+    def update_rollout(self, batches, *, in_bc_warmup):
+        """Run sequential optimizer updates for one contiguous segment of a rollout."""
+        state = (self._rng, self._actor, self._critic, self._target_critic_params)
+        state, metrics = self._update_rollout_jit(
+            state, jax.device_put(batches), self._residual_alpha, self._a_star_delta_clip_norm,
+            in_bc_warmup=in_bc_warmup,
+        )
+        jax.block_until_ready(state)
+        metrics = jax.device_get(metrics)
+        self._rng, self._actor, self._critic, self._target_critic_params = state
+        return metrics
 
     def update(self, batch: FrozenDict) -> Dict[str, float]:
         """Perform one critic + one actor update (backward compat)."""

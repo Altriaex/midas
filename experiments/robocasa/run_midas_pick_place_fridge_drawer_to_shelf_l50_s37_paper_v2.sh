@@ -14,7 +14,8 @@ midas_require_storage_roots
 RUN_ID="${MIDAS_RUN_ID:-$(date -u +%Y%m%dT%H%M%S)_$$}"
 midas_select_python robocasa
 
-EXP_NAME="${MIDAS_EXP_NAME_OVERRIDE:-midas_rc_ppfridge_l50s37_paper_v2_s0_a7_r1_seed_repro_test_${RUN_ID}}"
+TRAIN_SEED="${MIDAS_SEED:-0}"
+EXP_NAME="${MIDAS_EXP_NAME_OVERRIDE:-midas_rc_ppfridge_l50s37_paper_v2_s${TRAIN_SEED}_a7_r1_seed_repro_test_${RUN_ID}}"
 export MIDAS_EXP_DIR="${MIDAS_EXP_DIR:-$MIDAS_DATA_ROOT/midas_exps/robocasa/pi05_base_v1}"
 
 cd "$REPO_DIR"
@@ -34,32 +35,46 @@ export PYTHONNOUSERSITE=1
 ROBOCASA_SOURCE_DIR="${ROBOCASA_SOURCE_DIR:-$REPO_DIR/robocasa}"
 export PYTHONPATH="$ROBOCASA_SOURCE_DIR${PYTHONPATH:+:$PYTHONPATH}"
 export WANDB_ENTITY="${WANDB_ENTITY:-${MIDAS_WANDB_ENTITY:-}}"
-: "${WANDB_ENTITY:?Set WANDB_ENTITY to your W&B username or team}"
+if [[ -z "${MIDAS_SWANLAB_PROJECT:-}" ]]; then
+    : "${WANDB_ENTITY:?Set WANDB_ENTITY to your W&B username or team}"
+fi
 
 T_CONFIG=midas_pi05_robocasa_pick_place_fridge_drawer_to_shelf_l50_s37
 : "${T_CKPT:?Set T_CKPT to the frozen BC checkpoint directory for this task}"
 
 # Reusing the experiment name resumes a complete agent/replay snapshot.
-RESUME_ARGS=()
+EXTRA_ARGS=()
+if [[ -n "${MIDAS_ROBOCASA_MAX_ONLINE_CHUNKS:-}" ]]; then
+    EXTRA_ARGS+=(--robocasa_max_online_chunks "$MIDAS_ROBOCASA_MAX_ONLINE_CHUNKS")
+fi
 RUN_DIR="$MIDAS_EXP_DIR/$EXP_NAME"
 if compgen -G "$RUN_DIR/train_state/*.json" > /dev/null; then
-    RESUME_ARGS=(--resume_dir "$RUN_DIR")
+    EXTRA_ARGS+=(--resume_dir "$RUN_DIR")
     echo "Resuming MIDAS run from $RUN_DIR"
 else
     echo "Starting fresh MIDAS run in $RUN_DIR"
 fi
 
-"$PYTHON_BIN" -u -m training.launch_train_sim \
+export MIDAS_ROBOCASA_CAMERA_MODE=on_query
+
+PYTHON_ENTRY=(-m training.launch_train_sim)
+if [[ -n "${MIDAS_SWANLAB_TRANSPORT:-}" ]]; then
+    PYTHON_ENTRY=("$MIDAS_SWANLAB_TRANSPORT" training.launch_train_sim)
+fi
+
+"$PYTHON_BIN" -u "${PYTHON_ENTRY[@]}" \
     --algo midas \
     --env robocasa \
-    --prefix midas-robocasa-pick_place_fridge_drawer_to_shelf-l50_s37-seed0 \
+    --robocasa_num_envs "${MIDAS_ROBOCASA_NUM_ENVS:-8}" \
+    --robocasa_group_updates \
+    --prefix midas-robocasa-pick_place_fridge_drawer_to_shelf-l50_s37-seed"$TRAIN_SEED" \
     --exp_name "$EXP_NAME" \
     --launch_group_id paper_v2 \
     --wandb 1 \
     --wandb_project robocasa-midas-pi05-base-v1 \
     --batch_size 64 \
     --discount 0.999 \
-    --seed 0 \
+    --seed "$TRAIN_SEED" \
     --max_steps 2500000 \
     --eval_interval 25000 \
     --log_interval 500 \
@@ -103,4 +118,4 @@ fi
     --robocasa_horizon_scale 1.5 \
     --robocasa_horizon_cap 500 \
     --robocasa_use_right_view 1 \
-    "${RESUME_ARGS[@]}"
+    "${EXTRA_ARGS[@]}"

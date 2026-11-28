@@ -225,7 +225,15 @@ class ReplayBuffer(Dataset):
         self.data['actions'] = (self.data['actions'] - action_stats['mean']) / action_stats['std']
         self.data['next_actions'] = (self.data['next_actions'] - action_stats['mean']) / action_stats['std']
 
-    def sample(self, batch_size: int, keys: Optional[Iterable[str]] = None, indx: Optional[np.ndarray] = None) -> frozen_dict.FrozenDict:
+    def sample(
+        self,
+        batch_size: int,
+        keys: Optional[Iterable[str]] = None,
+        indx: Optional[np.ndarray] = None,
+        *,
+        include_pixels: bool = True,
+    ) -> frozen_dict.FrozenDict:
+        """Gather a replay batch, optionally leaving raw images in the buffer."""
         if indx is not None:
             indices = indx
         elif self.streaming_buffer_size:
@@ -245,6 +253,8 @@ class ReplayBuffer(Dataset):
             elif isinstance(self.data[x], dict):
                 data_dict[x] = {}
                 for y in self.data[x]:
+                    if not include_pixels and x in ("observations", "next_observations") and y == "pixels":
+                        continue
                     data_dict[x][y] = self.data[x][y][indices]
             else:
                 raise TypeError()

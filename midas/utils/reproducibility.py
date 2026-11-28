@@ -97,6 +97,9 @@ def _environment_root(env: Any) -> Any:
 def capture_environment_rng_state(env: Any) -> dict[str, Any]:
     """Capture RNGs and reset cursors owned by a supported environment."""
 
+    if hasattr(env, "get_worker_rng_states"):
+        return {"workers": env.get_worker_rng_states()}
+
     root = _environment_root(env)
     state: dict[str, Any] = {}
     for name, owner, attribute in (
@@ -119,6 +122,10 @@ def capture_environment_rng_state(env: Any) -> dict[str, Any]:
 
 def restore_environment_rng_state(env: Any, state: dict[str, Any]) -> None:
     """Restore environment state returned by :func:`capture_environment_rng_state`."""
+
+    if "workers" in state:
+        env.set_worker_rng_states(state["workers"])
+        return
 
     root = _environment_root(env)
     for name, owner, attribute in (

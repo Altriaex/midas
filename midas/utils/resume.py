@@ -179,9 +179,9 @@ def gc_old_snapshots(save_dir: str, current_step: int,
                      keep_every_n: Optional[int]) -> None:
     """Delete snapshots that are neither the current latest nor a milestone.
 
-    With ``keep_every_n`` set, retain snapshots whose step is a multiple of
-    ``keep_every_n`` plus the most recent (``current_step``); delete everything
-    else.
+    With ``keep_every_n`` set, retain the latest, explicitly marked milestones
+    and final snapshots, and legacy snapshots whose step is a multiple of
+    ``keep_every_n``.
 
     Selection is driven by ``train_state/*.json`` (the durable completion
     marker). Per-step ``replay_buffer/<S>/`` subdirs are deleted only for
@@ -212,7 +212,10 @@ def gc_old_snapshots(save_dir: str, current_step: int,
         format_version = 1
         try:
             with open(json_path) as f:
-                format_version = int(json.load(f).get('format_version', 1))
+                manifest = json.load(f)
+            if manifest.get('checkpoint_milestone') or manifest.get('final_checkpoint'):
+                continue
+            format_version = int(manifest.get('format_version', 1))
         except (OSError, json.JSONDecodeError):
             pass
         rb_dir = os.path.join(save_dir, 'replay_buffer', str(step))

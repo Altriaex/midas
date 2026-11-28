@@ -12,6 +12,7 @@ not diffusion noise space.
 import csv
 import json
 import os
+import time
 from pathlib import Path
 from typing import Optional
 from tqdm import tqdm
@@ -62,7 +63,9 @@ def _zero_pad_actions(actions, env_action_dim):
 
 def _save_resume_snapshot(variant, agent, online_replay_buffer, success_replay_buffer,
                           wandb_logger, step, total_env_steps,
-                          snapshot_state: SnapshotState, env=None, agent_dp=None):
+                          snapshot_state: SnapshotState, env=None, agent_dp=None, *,
+                          checkpoint_index=None, milestone_index=None, final_checkpoint=False,
+                          total_online_chunks=None):
     """Persist agent ckpt + replay-buffer deltas + train_state JSON for pre-emption resume.
 
     Layout under ``variant.outputdir``:
@@ -77,7 +80,10 @@ def _save_resume_snapshot(variant, agent, online_replay_buffer, success_replay_b
     into place only after every delta listed in the manifest is on disk.
     """
     save_dir = variant.outputdir
-    agent.save_checkpoint(save_dir, step, variant.checkpoint_interval)
+    # For vector snapshots only the manifest-based cleanup may prune model files.
+    # Flax retains every positive step with a spacing of one, even before the new manifest is durable.
+    model_keep_spacing = 1 if checkpoint_index is not None or final_checkpoint else variant.checkpoint_interval
+    agent.save_checkpoint(save_dir, step, model_keep_spacing)
 
     _maybe_save_buffer_delta(online_replay_buffer, 'online', save_dir, snapshot_state.online)
     _maybe_save_buffer_delta(success_replay_buffer, 'success', save_dir, snapshot_state.success)
@@ -112,6 +118,19 @@ def _save_resume_snapshot(variant, agent, online_replay_buffer, success_replay_b
             'delta_files': list(snapshot_state.success.prev_delta_files),
         },
     }
+
+    if total_online_chunks is not None:
+        train_state['total_online_chunks'] = int(total_online_chunks)
+    if checkpoint_index is not None:
+        train_state['checkpoint_index'] = int(checkpoint_index)
+    if milestone_index is not None:
+        train_state['checkpoint_milestone'] = int(milestone_index)
+    if final_checkpoint:
+        train_state['final_checkpoint'] = True
+
+    swanlab_run_id = getattr(wandb_logger, 'swanlab_run_id', None)
+    if swanlab_run_id:
+        train_state['swanlab_run_id'] = swanlab_run_id
 
     def _write_json(p):
         with open(p, 'w') as f:
@@ -273,6 +292,7 @@ def _sample_actor_batch(
     batch_size, success_buffer_ratio,
     success_buffer_min_size, use_success_buffer,
     shard_fn=None,
+    *, include_pixels=True,
 ):
     """Sample a batch for actor updates, optionally mixing in success buffer data.
     
@@ -300,18 +320,19 @@ def _sample_actor_batch(
         and len(success_replay_buffer) >= success_buffer_min_size
     )
     
+    sample_options = {} if include_pixels else {"include_pixels": False}
     if success_buffer_ready:
         success_batch_size = max(1, int(batch_size * success_buffer_ratio))
         main_batch_size = batch_size - success_batch_size
         
-        main_batch = replay_buffer.sample(main_batch_size)
-        success_batch = success_replay_buffer.sample(success_batch_size)
+        main_batch = replay_buffer.sample(main_batch_size, **sample_options)
+        success_batch = success_replay_buffer.sample(success_batch_size, **sample_options)
         
         # Concatenate: concat_recursive handles nested dicts
         mixed = concat_recursive([main_batch, success_batch])
         batch = frozen_dict.freeze(mixed)
     else:
-        batch = replay_buffer.sample(batch_size)
+        batch = replay_buffer.sample(batch_size, **sample_options)
     
     if shard_fn is not None:
         batch = shard_fn(batch)
@@ -319,11 +340,58 @@ def _sample_actor_batch(
     return batch
 
 
+def _grouped_rollout_metrics(variant, agent, start_step, num_steps, sample_mixed, sample_bc, eval_interval):
+    """Stage updates until the next optimizer-mode or evaluation boundary."""
+    end = start_step + num_steps
+    step = start_step
+    while step < end:
+        in_bc_warmup = step < variant.bc_warmup_steps
+        group_end = end
+        if eval_interval:
+            group_end = min(group_end, (step // eval_interval + 1) * eval_interval)
+        if in_bc_warmup:
+            group_end = min(group_end, variant.bc_warmup_steps)
+            critic_updates = variant.bc_warmup_num_critic_updates
+            actor_updates = variant.bc_warmup_num_actor_updates
+            sample_actor = sample_bc
+        else:
+            critic_updates = variant.num_critic_updates
+            actor_updates = variant.num_actor_updates
+            sample_actor = sample_mixed
+
+        chunks = group_end - step
+        first = sample_mixed()
+        critic_batches = jax.tree.map(
+            lambda value: np.empty((chunks, critic_updates, *value.shape), dtype=value.dtype), first,
+        )
+        actor_batches = jax.tree.map(
+            lambda value: np.empty((chunks, actor_updates, *value.shape), dtype=value.dtype), first,
+        )
+        for chunk in range(chunks):
+            for count, batches, sample in (
+                (critic_updates, critic_batches, sample_mixed),
+                (actor_updates, actor_batches, sample_actor),
+            ):
+                for index in range(count):
+                    batch = first if chunk == 0 and batches is critic_batches and index == 0 else sample()
+                    jax.tree.map(
+                        lambda destination, value: np.copyto(destination[chunk, index], value),
+                        batches, batch,
+                    )
+
+        metrics = agent.update_rollout((critic_batches, actor_batches), in_bc_warmup=in_bc_warmup)
+        del critic_batches, actor_batches
+        for index in range(chunks):
+            yield jax.tree.map(lambda values: values[index], metrics)
+        step = group_end
+
+
 def trajwise_alternating_training_loop_residual(
     variant, agent, env, eval_env, online_replay_buffer, replay_buffer, wandb_logger,
     perform_control_evals=True, shard_fn=None, agent_dp=None, success_replay_buffer=None,
     agent_vlm=None, start_step=0, start_total_env_steps=0,
     snapshot_state: Optional[SnapshotState] = None,
+    collect_batch=None, start_online_chunks=0,
 ):
     """Main training loop for MIDAS.
     
@@ -354,8 +422,17 @@ def trajwise_alternating_training_loop_residual(
               f'min_size={success_buffer_min_size}')
 
     total_env_steps = start_total_env_steps
+    total_online_chunks = start_online_chunks
+    online_chunk_limit = variant.get('robocasa_max_online_chunks', None)
+
     i = start_step
-    is_resumed = start_step > 0
+
+    def training_finished():
+        if online_chunk_limit is not None:
+            return total_online_chunks >= online_chunk_limit
+        return i > variant.max_steps
+
+    is_resumed = start_step > 0 or start_total_env_steps > 0
     if snapshot_state is None:
         snapshot_state = SnapshotState()
     if is_resumed:
@@ -414,22 +491,70 @@ def trajwise_alternating_training_loop_residual(
         print(f'[Demo BC Warmup] Complete.')
         i += demo_bc_steps
 
-    with tqdm(total=variant.max_steps, initial=i) as pbar:
-        while i <= variant.max_steps:
-            traj = collect_traj_residual(variant, agent, env, i, agent_dp, agent_vlm=agent_vlm)
-            traj_id = online_replay_buffer._traj_counter
-            add_online_data_to_buffer_residual(variant, traj, online_replay_buffer, success_replay_buffer)
-            total_env_steps += traj['env_steps']
+    checkpoint_interval = variant.checkpoint_interval
+    keep_interval = variant.get('keep_checkpoint_interval', None)
+    milestone_spacing = keep_interval // checkpoint_interval if keep_interval and checkpoint_interval > 0 else None
+    # A resumed run starts at the saved batch boundary, including every threshold it crossed.
+    last_checkpoint_index = i // checkpoint_interval if checkpoint_interval > 0 else 0
+    if collect_batch is not None and not is_resumed and training_finished():
+        _save_resume_snapshot(
+            variant, agent, online_replay_buffer, success_replay_buffer,
+            wandb_logger, step=i, total_env_steps=total_env_steps,
+            snapshot_state=snapshot_state, env=env, agent_dp=agent_dp,
+            checkpoint_index=last_checkpoint_index or None, final_checkpoint=True,
+            total_online_chunks=total_online_chunks,
+        )
+        return
+
+    grouped_updates = variant.get("robocasa_group_updates", False)
+    if grouped_updates:
+        def sample_mixed():
+            return _sample_actor_batch(
+                replay_buffer, success_replay_buffer, variant.batch_size,
+                success_buffer_ratio, success_buffer_min_size, use_success_buffer,
+                include_pixels=False,
+            )
+
+        def sample_bc():
+            return replay_buffer.sample(variant.batch_size, include_pixels=False)
+
+    vector_batches = 0
+    vector_update_seen = False
+    progress_total, progress_start = variant.max_steps, i
+    if online_chunk_limit is not None:
+        progress_total, progress_start = online_chunk_limit, total_online_chunks
+    with tqdm(total=progress_total, initial=progress_start) as pbar:
+        while not training_finished():
+            cycle_started = time.monotonic()
+            if collect_batch is None:
+                trajectories = [collect_traj_residual(variant, agent, env, i, agent_dp, agent_vlm=agent_vlm)]
+            else:
+                trajectories = collect_batch(variant, agent, env, i, agent_dp)
+            rollout_seconds = time.monotonic() - cycle_started
+            insertion_started = time.monotonic()
+            for traj in trajectories:
+                add_online_data_to_buffer_residual(variant, traj, online_replay_buffer, success_replay_buffer)
+            insertion_seconds = time.monotonic() - insertion_started
+            batch_env_steps = sum(traj['env_steps'] for traj in trajectories)
+            batch_transitions = sum(len(traj["rewards"]) for traj in trajectories)
+            if collect_batch is not None and total_online_chunks is not None:
+                total_online_chunks += batch_transitions
+            total_env_steps += batch_env_steps
+            total_trajectories = online_replay_buffer._traj_counter
             print('online buffer timesteps length:', len(online_replay_buffer))
-            print('online buffer num traj:', traj_id + 1)
+            print('online buffer num traj:', total_trajectories)
             if success_replay_buffer is not None:
                 print('success buffer timesteps length:', len(success_replay_buffer))
             print('total env steps:', total_env_steps)
             
-            if variant.get("num_online_gradsteps_batch", -1) > 0:
+            if collect_batch is None and variant.get("num_online_gradsteps_batch", -1) > 0:
                 num_gradsteps = variant.num_online_gradsteps_batch
             else:
-                num_gradsteps = len(traj["rewards"]) * variant.multi_grad_step
+                num_gradsteps = batch_transitions * variant.multi_grad_step
+            before_updates = i
+            critic_updates = actor_updates = 0
+            eval_seconds = 0.0
+            updates_started = time.monotonic()
 
             # UTD ratios: num_critic_updates and num_actor_updates per collected step
             num_critic_updates = getattr(variant, 'num_critic_updates', 1)
@@ -440,7 +565,15 @@ def trajwise_alternating_training_loop_residual(
                 if i == demo_bc_steps:
                     print('Performing evaluation for initial checkpoint...')
                     if perform_control_evals:
+                        eval_started = time.monotonic()
                         perform_control_eval_residual(agent, eval_env, i, variant, wandb_logger, agent_dp, agent_vlm=agent_vlm)
+                        eval_seconds += time.monotonic() - eval_started
+
+                if grouped_updates:
+                    group_metrics = _grouped_rollout_metrics(
+                        variant, agent, i, num_gradsteps, sample_mixed, sample_bc,
+                        variant.eval_interval if perform_control_evals else None,
+                    )
 
                 for _ in tqdm(range(num_gradsteps), desc='gradsteps', leave=False):
                     # Determine if we're in BC warmup phase
@@ -454,42 +587,45 @@ def trajwise_alternating_training_loop_residual(
                         curr_num_critic_updates = num_critic_updates
                         curr_num_actor_updates = num_actor_updates
 
-                    current_ratio = success_buffer_ratio
-
-                    # Critic updates: always TD learning (aggressive during warmup)
-                    critic_info = {}
-                    for _ in range(curr_num_critic_updates):
-                        critic_batch = _sample_actor_batch(
-                                replay_buffer, success_replay_buffer,
-                                variant.batch_size, current_ratio,
-                                success_buffer_min_size, use_success_buffer,
-                                shard_fn,
-                            )
-                        critic_info = agent.update_critic(critic_batch)
-
-                    # Actor updates: BC during warmup, RL after
-                    actor_info = {}
-                    if in_bc_warmup:
-                        # BC warmup: distill base policy actions via MSE
-                        for _ in range(curr_num_actor_updates):
-                            # Sample synchronously so the replay RNG state in a
-                            # checkpoint identifies the exact next batch. The
-                            # old prefetch iterator kept two already-sampled
-                            # batches in an uncheckpointed host queue.
-                            actor_batch = replay_buffer.sample(variant.batch_size)
-                            if shard_fn is not None:
-                                actor_batch = shard_fn(actor_batch)
-                            actor_info = agent.update_actor_bc(actor_batch)
+                    if grouped_updates:
+                        critic_info, actor_info = next(group_metrics)
                     else:
-                        # MIDAS is trained off-policy from the replay buffers.
-                        for _ in range(curr_num_actor_updates):
-                            actor_batch = _sample_actor_batch(
-                                replay_buffer, success_replay_buffer,
-                                variant.batch_size, current_ratio,
-                                success_buffer_min_size, use_success_buffer,
-                                shard_fn,
-                            )
-                            actor_info = agent.update_actor(actor_batch)
+                        current_ratio = success_buffer_ratio
+
+                        # Critic updates: always TD learning (aggressive during warmup)
+                        critic_info = {}
+                        for _ in range(curr_num_critic_updates):
+                            critic_batch = _sample_actor_batch(
+                                    replay_buffer, success_replay_buffer,
+                                    variant.batch_size, current_ratio,
+                                    success_buffer_min_size, use_success_buffer,
+                                    shard_fn,
+                                )
+                            critic_info = agent.update_critic(critic_batch)
+
+                        # Actor updates: BC during warmup, RL after
+                        actor_info = {}
+                        if in_bc_warmup:
+                            # BC warmup: distill base policy actions via MSE
+                            for _ in range(curr_num_actor_updates):
+                                # Sample synchronously so the replay RNG state in a
+                                # checkpoint identifies the exact next batch. The
+                                # old prefetch iterator kept two already-sampled
+                                # batches in an uncheckpointed host queue.
+                                actor_batch = replay_buffer.sample(variant.batch_size)
+                                if shard_fn is not None:
+                                    actor_batch = shard_fn(actor_batch)
+                                actor_info = agent.update_actor_bc(actor_batch)
+                        else:
+                            # MIDAS is trained off-policy from the replay buffers.
+                            for _ in range(curr_num_actor_updates):
+                                actor_batch = _sample_actor_batch(
+                                    replay_buffer, success_replay_buffer,
+                                    variant.batch_size, current_ratio,
+                                    success_buffer_min_size, use_success_buffer,
+                                    shard_fn,
+                                )
+                                actor_info = agent.update_actor(actor_batch)
 
                     # Combine info for logging
                     update_info = {**critic_info, **actor_info}
@@ -503,7 +639,10 @@ def trajwise_alternating_training_loop_residual(
                         print(f'[BC Warmup -> RL] Transitioning at step {i}')
                         print(f'{"="*60}\n')
 
-                    pbar.update()
+                    critic_updates += curr_num_critic_updates
+                    actor_updates += curr_num_actor_updates
+                    if online_chunk_limit is None:
+                        pbar.update()
                     i += 1
 
                     if i % variant.log_interval == 0:
@@ -538,24 +677,76 @@ def trajwise_alternating_training_loop_residual(
                                 and success_replay_buffer is not None 
                                 and len(success_replay_buffer) >= success_buffer_min_size
                             ),
-                            'episode_return (exploration)': traj['episode_return'],
-                            'is_success (exploration)': int(traj['is_success']),
+                            'episode_return (exploration)': np.mean([traj['episode_return'] for traj in trajectories]),
+                            'is_success (exploration)': np.mean([traj['is_success'] for traj in trajectories]),
                         }, i)
 
                     if i % variant.eval_interval == 0:
                         wandb_logger.log({'num_online_samples': len(online_replay_buffer)}, step=i)
-                        wandb_logger.log({'num_online_trajs': traj_id + 1}, step=i)
+                        wandb_logger.log({'num_online_trajs': total_trajectories}, step=i)
                         wandb_logger.log({'env_steps': total_env_steps}, step=i)
                         if perform_control_evals:
+                            eval_started = time.monotonic()
                             perform_control_eval_residual(agent, eval_env, i, variant, wandb_logger, agent_dp, agent_vlm=agent_vlm)
+                            eval_seconds += time.monotonic() - eval_started
 
-                    if variant.checkpoint_interval != -1 and i % variant.checkpoint_interval == 0:
+                    if collect_batch is None and variant.checkpoint_interval != -1 and i % variant.checkpoint_interval == 0:
                         _save_resume_snapshot(
                             variant, agent, online_replay_buffer, success_replay_buffer,
                             wandb_logger, step=i, total_env_steps=total_env_steps,
                             snapshot_state=snapshot_state,
                             env=env, agent_dp=agent_dp,
                         )
+
+            if collect_batch is not None:
+                if i > before_updates:
+                    jax.block_until_ready((critic_info, actor_info))
+                if online_chunk_limit is not None:
+                    pbar.update(batch_transitions)
+                update_seconds = time.monotonic() - updates_started - eval_seconds
+                snapshot_seconds = 0.0
+                checkpoint_index = i // checkpoint_interval if checkpoint_interval > 0 else 0
+                final_checkpoint = training_finished()
+                if checkpoint_index > last_checkpoint_index or final_checkpoint:
+                    # A completed batch can cover several thresholds with one durable snapshot.
+                    milestone_index = None
+                    if milestone_spacing is not None:
+                        reached_milestone = checkpoint_index // milestone_spacing * milestone_spacing
+                        if reached_milestone > last_checkpoint_index:
+                            milestone_index = reached_milestone
+                    snapshot_started = time.monotonic()
+                    _save_resume_snapshot(
+                        variant, agent, online_replay_buffer, success_replay_buffer,
+                        wandb_logger, step=i, total_env_steps=total_env_steps,
+                        snapshot_state=snapshot_state, env=env, agent_dp=agent_dp,
+                        checkpoint_index=checkpoint_index or None,
+                        milestone_index=milestone_index, final_checkpoint=final_checkpoint,
+                        total_online_chunks=total_online_chunks,
+                    )
+                    last_checkpoint_index = checkpoint_index
+                    snapshot_seconds = time.monotonic() - snapshot_started
+                record = {
+                    "batch": vector_batches,
+                    "first_collection": vector_batches == 0,
+                    "first_update": i > before_updates and not vector_update_seen,
+                    "trajectories": len(trajectories),
+                    "env_steps": batch_env_steps,
+                    "transitions": batch_transitions,
+                    "total_online_chunks": total_online_chunks,
+                    "update_start": before_updates,
+                    "update_end": i,
+                    "critic_updates": critic_updates,
+                    "actor_updates": actor_updates,
+                    "rollout_seconds": rollout_seconds,
+                    "insertion_seconds": insertion_seconds,
+                    "update_seconds": update_seconds,
+                    "evaluation_seconds": eval_seconds,
+                    "snapshot_seconds": snapshot_seconds,
+                    "cycle_seconds": time.monotonic() - cycle_started,
+                }
+                print("[MIDAS vector cycle] " + json.dumps(record), flush=True)
+                vector_batches += 1
+                vector_update_seen |= i > before_updates
 
 
 def add_online_data_to_buffer_residual(variant, traj, online_replay_buffer, success_replay_buffer=None):
@@ -624,6 +815,113 @@ def add_online_data_to_buffer_residual(variant, traj, online_replay_buffer, succ
     online_replay_buffer.increment_traj_counter()
     if success_replay_buffer is not None and is_success > 0.5:
         success_replay_buffer.increment_traj_counter()
+
+
+def _sparse_chunk_rewards(query_steps, is_success):
+    """Preserve MiDAS rewards and bootstrap masks at query boundaries."""
+    rewards = -np.ones(query_steps)
+    masks = np.ones(query_steps)
+    if is_success:
+        rewards[-1] = 0
+        masks[-1] = 0
+    return rewards, masks
+
+
+def collect_robocasa_vector_batch(variant, agent, env, i, agent_dp, convert_action):
+    """Collect one complete episode per worker before changing the policy."""
+    count = len(env)
+    active = list(range(count))
+    observations, reset_info = env.reset()
+    print(f"[Vector RoboCasa] initial episodes={[info.get('episode_id') for info in reset_info]}")
+    trajectories = [
+        dict(observations=[], actions=[], base_actions=[], episode_return=0.0, env_steps=0, is_success=False)
+        for _ in range(count)
+    ]
+    query_freq = variant.query_freq
+    force_zero = (i == 0 and variant.use_zero_residual_initially) or i < variant.bc_warmup_steps
+    started = time.monotonic()
+
+    for step in range(variant.max_timesteps):
+        if step % query_freq == 0:
+            # Keep a static policy batch to avoid recompiling as workers finish.
+            # Completed slots supply their final observation and are never stepped again.
+            policy_input = [obs_to_pi_zero_input(obs, variant) for obs in observations]
+            policy_output = agent_dp.infer_batch(policy_input, return_vlm_embedding=True)
+            base_chunks = policy_output["actions"][:, :query_freq, :variant.action_dim]
+            embeddings = policy_output["vlm_embedding"].mean(axis=1)  # [worker, width]
+            actor_obs = [
+                _robocasa_chunk_observation(variant, observations[j], base_chunks[j], embeddings[j])
+                for j in range(count)
+            ]
+            if force_zero:
+                action_chunks = np.clip(base_chunks, -1.0, 1.0)
+            else:
+                actions = agent.eval_actions(concat_recursive(actor_obs))
+                actions = actions.reshape(count, query_freq, variant.action_dim)
+                action_chunks = np.clip(np.nan_to_num(actions, nan=0.0, posinf=0.0, neginf=0.0), -1.0, 1.0)
+            for j in active:
+                traj = trajectories[j]
+                traj["observations"].append(actor_obs[j])
+                traj["actions"].append(action_chunks[j])
+                traj["base_actions"].append(base_chunks[j])
+
+        # Tianshou does not auto-reset. Store each terminal observation before dropping its ID.
+        actions = [
+            convert_action(_zero_pad_actions(action_chunks[j, step % query_freq], variant.env_action_dim))
+            for j in active
+        ]
+        # Retain the image consumed by the next policy query or the horizon boundary.
+        capture_after_step = (step + 1) % query_freq == 0 or step + 1 == variant.max_timesteps
+        next_obs, rewards, terminated, truncated, infos = env.step(
+            actions,
+            id=active,
+            render_cameras=capture_after_step,
+        )
+        remaining = []
+        for j, observation, reward, term, trunc, info in zip(
+            active, next_obs, rewards, terminated, truncated, infos, strict=True
+        ):
+            if info["env_id"] != j:
+                raise RuntimeError(f"RoboCasa step returned slot {info['env_id']} for worker {j}")
+            traj = trajectories[j]
+            observations[j] = observation
+            traj["episode_return"] += float(reward)
+            traj["env_steps"] += 1
+            traj["is_success"] = bool(info.get("success", False))
+            if not (term or trunc or traj["is_success"]):
+                remaining.append(j)
+        active = remaining
+        if not active:
+            break
+
+    # Match the single-worker replay schema, including the final VLM context.
+    final_inputs = [obs_to_pi_zero_input(obs, variant) for obs in observations]
+    final_embeddings = agent_dp.get_prefix_rep_batch(final_inputs).mean(axis=1)
+    for j, traj in enumerate(trajectories):
+        traj["observations"].append(_robocasa_chunk_observation(
+            variant, observations[j], traj["base_actions"][-1], final_embeddings[j]
+        ))
+        traj["rewards"], traj["masks"] = _sparse_chunk_rewards(len(traj["actions"]), traj["is_success"])
+    steps = sum(traj["env_steps"] for traj in trajectories)
+    chunks = sum(len(traj["rewards"]) for traj in trajectories)
+    print(f"[Vector RoboCasa] trajectories={count} env_steps={steps} chunks={chunks} "
+          f"sample_seconds={time.monotonic() - started:.3f}")
+    camera_metrics = env.camera_metrics()
+    if camera_metrics is not None:
+        print("[MIDAS camera metrics] " + json.dumps(camera_metrics), flush=True)
+    return trajectories
+
+
+def _robocasa_chunk_observation(variant, observation, base_chunk, embedding):
+    # Replay retains a singleton batch and trailing singleton feature channel per worker.
+    result = {
+        "pixels": obs_to_img(observation, variant)[np.newaxis, ..., np.newaxis],
+        "vlm_embedding": embedding[np.newaxis, ..., np.newaxis],
+        "base_action": base_chunk[np.newaxis, ..., np.newaxis],
+    }
+    if variant.add_states:
+        result["state"] = obs_to_qpos(observation, variant)[np.newaxis, ..., np.newaxis]
+    return result
 
 
 def collect_traj_residual(variant, agent, env, i, agent_dp=None, agent_vlm=None):
@@ -941,13 +1239,7 @@ def collect_traj_residual(variant, agent, env, i, agent_dp=None, agent_vlm=None)
         else:
             masks = np.ones(query_steps)
     else:
-        # Sparse -1/0 reward for SAC training
-        if is_success:
-            rewards = np.concatenate([-np.ones(query_steps - 1), [0]])
-            masks = np.concatenate([np.ones(query_steps - 1), [0]])
-        else:
-            rewards = -np.ones(query_steps)
-            masks = np.ones(query_steps)
+        rewards, masks = _sparse_chunk_rewards(query_steps, is_success)
 
     return {
         'observations': obs_list,
@@ -1375,7 +1667,8 @@ def _perform_control_eval_residual(agent, env, i, variant, wandb_logger, agent_d
                 variant.pi_05_ckpt_dir if eval_base_only else variant.restore_checkpoint_path
             ),
             'eval_base_only': bool(eval_base_only),
-            'pi_05_config': variant.get('pi_05_config'),
+            'pi_05_config': variant.get('evaluation_policy_config', variant.get('pi_05_config')),
+            'eval_seed': int(variant.seed) + EVAL_SEED_OFFSET,
             'pi_05_ckpt_dir': variant.get('pi_05_ckpt_dir'),
             'env': variant.env,
             'robocasa_env_name': variant.get('robocasa_env_name_resolved'),

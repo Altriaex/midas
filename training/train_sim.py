@@ -28,6 +28,7 @@ from gym.spaces import Dict, Box
 # Heavy environment/model imports are deferred for the CartPole smoke path.
 
 from midas.data import ReplayBuffer
+from openpi.shared.swanlab_logger import SwanLabLogger
 from midas.utils.wandb_logger import WandBLogger, create_exp_name
 from midas.utils.resume import resolve_resume, sweep_orphan_deltas
 from midas.utils.reproducibility import (
@@ -39,13 +40,14 @@ from midas.utils.reproducibility import (
 import tempfile
 from functools import partial
 from training.train_utils_sim import (
+    collect_robocasa_vector_batch,
     trajwise_alternating_training_loop_residual,
     _seed_snapshot_state_from_resume,
 )
 from jax.experimental.compilation_cache import compilation_cache
 
-home_dir = os.environ['HOME']
-compilation_cache.initialize_cache(os.path.join(home_dir, 'jax_compilation_cache'))
+cache_dir = os.environ.get("JAX_COMPILATION_CACHE_DIR", os.path.join(os.environ["HOME"], "jax_compilation_cache"))
+compilation_cache.set_cache_dir(cache_dir)
 
 
 def _get_libero_env(task, bddl_file_path, resolution, seed):
@@ -151,9 +153,12 @@ def main_residual(variant):
 
     seed_process(variant.seed)
     eval_base_only = variant.get('eval_base_only', False)
+    collect_batch = None
 
     devices = jax.local_devices()
     num_devices = len(devices)
+    if variant.get("robocasa_group_updates", False) and num_devices != 1:
+        raise ValueError("Grouped RoboCasa training requires one device")
     if not eval_base_only:
         assert variant.batch_size % num_devices == 0
     print('num devices', num_devices)
@@ -195,6 +200,11 @@ def main_residual(variant):
 
     resume_info = resolve_resume(resume_dir) if resume_dir else None
     if resume_info is not None:
+        if (
+            variant.get('robocasa_max_online_chunks') is not None
+            and resume_info['train_state'].get('total_online_chunks') is None
+        ):
+            raise ValueError('Cannot restore an online chunk budget from a snapshot without its online chunk count.')
         # Override exp_name with the saved one so wandb run id and outputdir
         # both line up with the original run.
         saved_exp_name = resume_info['train_state']['exp_name']
@@ -305,7 +315,8 @@ def main_residual(variant):
         # Load pi config early to read scene restriction for env creation
         from openpi.training import config as openpi_config
         variant._pi_config = openpi_config.get_config(variant.pi_05_config)
-        pi_data_config = variant._pi_config.data
+        reset_config = variant.get('robocasa_eval_reset_config') or variant.pi_05_config
+        pi_data_config = openpi_config.get_config(reset_config).data
 
         # Resolve robocasa_env_name: may be a task set name or a direct env name
         robocasa_env_name = variant.robocasa_env_name
@@ -327,22 +338,21 @@ def main_residual(variant):
         else:
             env_kwargs["split"] = variant.robocasa_split
 
-        env = gymnasium.make(
-            f"robocasa/{robocasa_env_name}",
-            **env_kwargs,
-        )
+        num_envs = variant.get("robocasa_num_envs", 0)
+        env = None if num_envs else gymnasium.make(f"robocasa/{robocasa_env_name}", **env_kwargs)
         eval_env_kwargs = dict(env_kwargs)
         eval_env_kwargs["seed"] = variant.seed + EVAL_SEED_OFFSET
         eval_env = gymnasium.make(
             f"robocasa/{robocasa_env_name}",
             **eval_env_kwargs,
         )
-        obs, info = env.reset()
+        initial_env = eval_env if num_envs else env
+        obs, info = initial_env.reset()
 
         # Verify env accepted the scene restriction
         if "layout_and_style_ids" in env_kwargs:
             requested = set(map(tuple, env_kwargs["layout_and_style_ids"]))
-            env_ids = getattr(env.unwrapped, "layout_and_style_ids", None)
+            env_ids = getattr(initial_env.unwrapped, "layout_and_style_ids", None)
             if env_ids is not None:
                 actual = set(map(tuple, env_ids))
                 assert actual == requested, (
@@ -363,6 +373,7 @@ def main_residual(variant):
         eval_init_mode = getattr(pi_data_config, 'eval_init_mode', None)
         eval_controller = None
         variant.robocasa_eval_setup = {
+            'config': reset_config,
             'reset_mode': eval_init_mode or 'random',
             'layout_and_style_ids': pi_data_config.layout_and_style_ids,
         }
@@ -382,26 +393,24 @@ def main_residual(variant):
             if object_ori_noise is None:
                 object_ori_noise = getattr(pi_data_config, "eval_object_ori_noise", 0.0)
 
-            def make_reset_controller(seed):
-                return RoboCasaEvalResetController(
-                    dataset_path=dataset_path,
-                    eval_init_mode=eval_init_mode,
-                    layout_and_style_ids=pi_data_config.layout_and_style_ids,
-                    eval_pool_episode_ids=getattr(pi_data_config, 'eval_pool_episode_ids', None),
-                    eval_pool_fixture_refs=getattr(pi_data_config, 'eval_pool_fixture_refs', None),
-                    eval_pool_object_categories=getattr(pi_data_config, 'eval_pool_object_categories', None),
-                    keep_robot_pose=getattr(pi_data_config, 'eval_keep_robot_pose', False),
-                    robot_pose_noise=robot_pose_noise,
-                    object_pose_noise=object_pose_noise,
-                    object_ori_noise=object_ori_noise,
-                    rng_seed=seed,
-                )
-
-            eval_controller = make_reset_controller(variant.seed)
-            evaluation_reset_controller = make_reset_controller(
-                variant.seed + EVAL_SEED_OFFSET
+            reset_kwargs = dict(
+                dataset_path=dataset_path,
+                eval_init_mode=eval_init_mode,
+                layout_and_style_ids=pi_data_config.layout_and_style_ids,
+                eval_pool_episode_ids=pi_data_config.eval_pool_episode_ids,
+                eval_pool_fixture_refs=pi_data_config.eval_pool_fixture_refs,
+                eval_pool_object_categories=pi_data_config.eval_pool_object_categories,
+                keep_robot_pose=pi_data_config.eval_keep_robot_pose,
+                robot_pose_noise=robot_pose_noise,
+                object_pose_noise=object_pose_noise,
+                object_ori_noise=object_ori_noise,
             )
-            env.unwrapped._eval_reset_controller = eval_controller
+            eval_controller = RoboCasaEvalResetController(**reset_kwargs, rng_seed=variant.seed)
+            evaluation_reset_controller = RoboCasaEvalResetController(
+                **reset_kwargs, rng_seed=variant.seed + EVAL_SEED_OFFSET
+            )
+            if env is not None:
+                env.unwrapped._eval_reset_controller = eval_controller
             eval_env.unwrapped._eval_reset_controller = evaluation_reset_controller
             variant.robocasa_eval_setup.update(
                 dataset_path=str(dataset_path),
@@ -429,6 +438,15 @@ def main_residual(variant):
                 f"environment action dimension ({env_action_dim})"
             )
         variant.env_action_dim = env_action_dim
+        if num_envs:
+            from robocasa.utils.env_utils import convert_action
+            from training.robocasa_vector_env import make_robocasa_vector_env
+
+            if eval_init_mode != "exact_state_replay":
+                raise ValueError("Vector RoboCasa training requires exact-state replay")
+            env_kwargs.pop("seed")
+            env = make_robocasa_vector_env(robocasa_env_name, env_kwargs, reset_kwargs, variant.seed, num_envs)
+            collect_batch = partial(collect_robocasa_vector_batch, convert_action=convert_action)
         print(f"RoboCasa env: {robocasa_env_name}, horizon={horizon}, "
               f"action_dim={variant.action_dim}/{env_action_dim}, "
               f"task: {variant.task_description}")
@@ -446,26 +464,38 @@ def main_residual(variant):
     else:
         raise NotImplementedError(f"Unknown env: {variant.env}")
 
-    # WandB setup
-    group_name = variant.prefix + '_' + variant.launch_group_id
-    wandb_output_dir = tempfile.mkdtemp(prefix="wandb_", dir=outputdir)
-    if resume_info is not None and variant.wandb:
-        saved_run_id = resume_info['train_state'].get('wandb_run_id')
-        if not saved_run_id:
-            raise ValueError(
-                f"resume_dir snapshot at step {resume_info['step']} has no "
-                f"wandb_run_id; the original run was either offline or did not "
-                f"log to wandb. Cannot guarantee same-run resume."
-            )
+    swanlab_project = os.environ.get("MIDAS_SWANLAB_PROJECT") if not variant.eval_only else None
+    swanlab_run_id = resume_info["train_state"].get("swanlab_run_id") if resume_info else None
+    if swanlab_run_id and not swanlab_project:
+        raise ValueError("Set MIDAS_SWANLAB_PROJECT to resume an online SwanLab run")
+    if swanlab_project:
+        if resume_info and not swanlab_run_id:
+            raise ValueError("Resuming online training requires the checkpoint's SwanLab run ID")
+        wandb_logger = SwanLabLogger(
+            swanlab_project, os.environ.get("MIDAS_SWANLAB_WORKSPACE"), expname, variant,
+            pathlib.Path(outputdir) / "swanlab", run_id=swanlab_run_id,
+        )
     else:
-        saved_run_id = None
+        # WandB setup
+        group_name = variant.prefix + '_' + variant.launch_group_id
+        wandb_output_dir = tempfile.mkdtemp(prefix="wandb_", dir=outputdir)
+        if resume_info is not None and variant.wandb:
+            saved_run_id = resume_info['train_state'].get('wandb_run_id')
+            if not saved_run_id:
+                raise ValueError(
+                    f"resume_dir snapshot at step {resume_info['step']} has no "
+                    f"wandb_run_id; the original run was either offline or did not "
+                    f"log to wandb. Cannot guarantee same-run resume."
+                )
+        else:
+            saved_run_id = None
 
-    wandb_logger = WandBLogger(
-        variant.wandb, variant, variant.wandb_project,
-        experiment_id=expname, output_dir=wandb_output_dir, group_name=group_name,
-        resume=resume_info is not None and variant.wandb,
-        run_id=saved_run_id,
-    )
+        wandb_logger = WandBLogger(
+            variant.wandb, variant, variant.wandb_project,
+            experiment_id=expname, output_dir=wandb_output_dir, group_name=group_name,
+            resume=resume_info is not None and variant.wandb,
+            run_id=saved_run_id,
+        )
 
     if eval_base_only:
         env_action_dim = {'libero': 7, 'robocasa': 12, 'cartpole': 1}[variant.env]
@@ -511,9 +541,26 @@ def main_residual(variant):
         else:
             raise NotImplementedError()
         
-        agent_dp = policy_config.create_trained_policy(
-            config, checkpoint_dir, seed=variant.seed
-        )
+        if collect_batch is not None:
+            bc_configs = {
+                "midas_pi05_robocasa_pick_place_counter_to_cabinet_exact_replay_l1_s1_ep32":
+                    "pi05_robocasa_bc_counter_to_cabinet_l1_s1_ep32",
+                "midas_pi05_robocasa_pick_place_fridge_drawer_to_shelf_l50_s37":
+                    "pi05_robocasa_bc_fridge_drawer_to_shelf_l50_s37",
+                "midas_pi05_robocasa_prepare_coffee_l25_s29_var1":
+                    "pi05_robocasa_bc_prepare_coffee_l25_s29",
+            }
+            config = openpi_config.get_config(bc_configs[config.name])
+        if variant.get('robocasa_eval_official_policy', False):
+            from training.evaluation.robocasa_official_policy import OFFICIAL_POLICY_CONFIG, create_official_policy
+
+            agent_dp = create_official_policy(pathlib.Path(checkpoint_dir), variant.seed)
+            variant.evaluation_policy_config = OFFICIAL_POLICY_CONFIG
+        else:
+            agent_dp = policy_config.create_trained_policy(
+                config, checkpoint_dir, seed=variant.seed
+            )
+            variant.evaluation_policy_config = config.name
         print(f"Loaded frozen Pi-0.5 policy from {checkpoint_dir}")
 
     if eval_base_only:
@@ -700,7 +747,7 @@ def main_residual(variant):
             agent_dp=agent_dp,
             variant=variant,
             num_demos=variant.get('num_demos', -1),
-            task_description=variant.get('task_description', None),
+            # LeRobot demonstrations carry the instruction for each episode.
             pi_data_config=pi_data_config,
             eval_controller=(
                 eval_controller
@@ -810,9 +857,11 @@ def main_residual(variant):
 
         start_step = resume_info['step']
         start_total_env_steps = int(resume_info['train_state'].get('total_env_steps', 0))
+        start_online_chunks = resume_info['train_state'].get('total_online_chunks')
     else:
         start_step = 0
         start_total_env_steps = 0
+        start_online_chunks = 0
 
     # Clean up delta files from any prior crash whose JSON manifest never
     # landed; safe to call regardless of format because v1 directories live
@@ -821,6 +870,10 @@ def main_residual(variant):
     if orphans:
         print(f"Removed {len(orphans)} orphan delta files: "
               f"{[os.path.basename(p) for p in orphans[:5]]}{'...' if len(orphans) > 5 else ''}")
+
+    if num_devices > 1:
+        agent.replicate_training_state(sharding.replicate())
+        print(f"Placed MIDAS learner state on {num_devices} JAX devices: {devices}")
 
     # Start training
     try:
@@ -831,7 +884,9 @@ def main_residual(variant):
             agent_vlm=agent_vlm,
             start_step=start_step,
             start_total_env_steps=start_total_env_steps,
+            start_online_chunks=start_online_chunks,
             snapshot_state=snapshot_state,
+            collect_batch=collect_batch,
         )
     finally:
         # Drain any in-flight async checkpoint writes before the process exits.
@@ -844,3 +899,5 @@ def main_residual(variant):
         for candidate in (eval_env, env):
             if hasattr(candidate, "close"):
                 candidate.close()
+        if swanlab_project:
+            wandb_logger.finish()
