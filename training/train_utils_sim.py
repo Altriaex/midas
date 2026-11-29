@@ -827,11 +827,15 @@ def _sparse_chunk_rewards(query_steps, is_success):
     return rewards, masks
 
 
-def collect_robocasa_vector_batch(variant, agent, env, i, agent_dp, convert_action):
-    """Collect one complete episode per worker before changing the policy."""
+def collect_robocasa_vector_batch(variant, agent, env, i, agent_dp, convert_action, reward_client=None):
+    """Collect episodes and optionally expose a reward_scores handle on each trajectory.
+
+    Scores accompany the existing trajectory fields for the caller to consume.
+    """
     count = len(env)
     active = list(range(count))
     observations, reset_info = env.reset()
+    reward_batch = next(reward_client.batches) if reward_client is not None else None
     print(f"[Vector RoboCasa] initial episodes={[info.get('episode_id') for info in reset_info]}")
     trajectories = [
         dict(observations=[], actions=[], base_actions=[], episode_return=0.0, env_steps=0, is_success=False)
@@ -847,6 +851,18 @@ def collect_robocasa_vector_batch(variant, agent, env, i, agent_dp, convert_acti
             # Completed slots supply their final observation and are never stepped again.
             policy_input = [obs_to_pi_zero_input(obs, variant) for obs in observations]
             policy_output = agent_dp.infer_batch(policy_input, return_vlm_embedding=True)
+
+            # Only observations after executed blocks have an associated score.
+            if reward_client is not None:
+                for j in active:
+                    traj = trajectories[j]
+                    if step == 0:
+                        traj["reward_scores"] = reward_client.open_trajectory(
+                            reward_batch, j, policy_input[j]["prompt"], observations[j],
+                        )
+                    else:
+                        traj["reward_scores"].record(observations[j], traj["env_steps"])
+
             base_chunks = policy_output["actions"][:, :query_freq, :variant.action_dim]
             embeddings = policy_output["vlm_embedding"].mean(axis=1)  # [worker, width]
             actor_obs = [
@@ -890,9 +906,17 @@ def collect_robocasa_vector_batch(variant, agent, env, i, agent_dp, convert_acti
             traj["is_success"] = bool(info.get("success", False))
             if not (term or trunc or traj["is_success"]):
                 remaining.append(j)
+            elif reward_client is not None:
+                traj["reward_scores"].record(observation, traj["env_steps"], final=True)
         active = remaining
         if not active:
             break
+
+    # Workers still active at the horizon also need their final executed block scored.
+    if reward_client is not None:
+        for j in active:
+            traj = trajectories[j]
+            traj["reward_scores"].record(observations[j], traj["env_steps"], final=True)
 
     # Match the single-worker replay schema, including the final VLM context.
     final_inputs = [obs_to_pi_zero_input(obs, variant) for obs in observations]
