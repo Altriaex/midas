@@ -7,6 +7,7 @@ __pycache__/
 build/
 dist/
 .venv/
+/.conda-robocasa/
 wandb/
 wandb_config.py
 # Track portable launchers and documentation, not generated experiment artifacts.

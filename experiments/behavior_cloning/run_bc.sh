@@ -125,7 +125,9 @@ done
 case "${OPENPI_BC_WANDB_ENABLED:-1}" in
     1)
         export WANDB_ENTITY="${WANDB_ENTITY:-${MIDAS_WANDB_ENTITY:-}}"
-        : "${WANDB_ENTITY:?Set WANDB_ENTITY, or set OPENPI_BC_WANDB_ENABLED=0}"
+        if [[ -z "${MIDAS_SWANLAB_PROJECT:-}" ]]; then
+            : "${WANDB_ENTITY:?Set WANDB_ENTITY, or set OPENPI_BC_WANDB_ENABLED=0}"
+        fi
         ;;
     0)
         TRAIN_ARGS+=(--no-wandb-enabled)
