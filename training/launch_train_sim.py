@@ -88,7 +88,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--multi_grad_step", default=1, type=int)
     parser.add_argument("--num_online_gradsteps_batch", default=-1, type=int)
     parser.add_argument("--resize_image", default=224, type=int)
-    parser.add_argument("--query_freq", default=10, type=int)
+    parser.add_argument("--query_freq", default=5, type=int)
     parser.add_argument(
         "--action_dim",
         default=-1,
@@ -113,7 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pi_05_ckpt_dir", default="")
     parser.add_argument("--reward_type", default="sparse", choices=["sparse", "dense"])
     parser.add_argument("--residual_alpha", default=0.1, type=float)
-    parser.add_argument("--chunk_len", default=10, type=int)
+    parser.add_argument("--chunk_len", default=5, type=int)
     parser.add_argument("--use_zero_residual_initially", default=1, type=int)
     parser.add_argument("--predict_a_exec", default=0, type=int)
     parser.add_argument("--learn_std", default=1, type=int)
@@ -176,7 +176,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--robocasa_eval_official_policy",
         action="store_true",
-        help="Load the fixed official RoboCasa policy and checkpoint normalization during base-only evaluation.",
+        help="Use the official RoboCasa checkpoint as the frozen policy for training or evaluation.",
     )
     parser.add_argument("--robocasa_horizon_scale", default=1.5, type=float)
     parser.add_argument("--robocasa_horizon_cap", default=0, type=int)
@@ -276,6 +276,16 @@ def parse_args(argv: list[str] | None = None):
             parser.error("--eval_base_only requires 0 < --query_freq <= --chunk_len")
     if variant.resume_dir and variant.restore_checkpoint_path:
         parser.error("--resume_dir and --restore_checkpoint_path are mutually exclusive")
+    official_midas = variant.robocasa_eval_official_policy and not variant.eval_base_only
+    if variant.robocasa_eval_official_policy and variant.env != "robocasa":
+        parser.error("--robocasa_eval_official_policy requires RoboCasa")
+    if official_midas and (
+        not variant.use_vlm_embedding or variant.vlm_embedding_dim != 1024 or variant.vlm_base_config
+    ):
+        parser.error(
+            "Official RoboCasa MiDAS requires --use_vlm_embedding 1 "
+            "--vlm_embedding_dim 1024 from the same frozen policy"
+        )
     if variant.env != "cartpole" and not variant.pi_05_config:
         parser.error("--pi_05_config is required for LIBERO and RoboCasa")
     if variant.env != "cartpole" and not variant.pi_05_ckpt_dir:
@@ -286,7 +296,7 @@ def parse_args(argv: list[str] | None = None):
         if variant.env != "robocasa" or variant.eval_only or variant.robocasa_num_envs < 2:
             parser.error("--robocasa_num_envs requires at least two online RoboCasa workers")
         if not (
-            0 < variant.query_freq == variant.chunk_len
+            (official_midas or 0 < variant.query_freq == variant.chunk_len)
             and variant.requery_base_policy and variant.predict_a_exec and variant.use_vlm_embedding
             and not variant.actor_pop_base_actions and not variant.vlm_base_config
             and variant.reward_type == "sparse"
@@ -313,10 +323,6 @@ def parse_args(argv: list[str] | None = None):
         parser.error("--eval_episodes/--num_evals must be greater than zero")
     if variant.robocasa_eval_reset_config and (variant.env != "robocasa" or not variant.eval_only):
         parser.error("--robocasa_eval_reset_config requires RoboCasa evaluation")
-    if variant.robocasa_eval_official_policy and (
-        variant.env != "robocasa" or not variant.eval_base_only
-    ):
-        parser.error("--robocasa_eval_official_policy requires base-only RoboCasa evaluation")
     if variant.pos_perturb_radius < 0:
         parser.error("--pos_perturb_radius cannot be negative")
     if variant.pos_perturb_radius and variant.env != "libero":
@@ -338,7 +344,7 @@ def parse_args(argv: list[str] | None = None):
             "--midas_a_star_delta_clip_norm is required when "
             "--midas_use_trust_region=1"
         )
-    if not variant.requery_base_policy and variant.chunk_len % variant.query_freq:
+    if not official_midas and not variant.requery_base_policy and variant.chunk_len % variant.query_freq:
         parser.error("--chunk_len must be divisible by --query_freq")
     return variant
 

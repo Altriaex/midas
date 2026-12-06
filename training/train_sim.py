@@ -25,9 +25,8 @@ import numpy as np
 import gym
 from gym.spaces import Dict, Box
 
-# Heavy environment/model imports are deferred for the CartPole smoke path.
-
 from midas.data import ReplayBuffer
+from openpi.shared import download
 from openpi.shared.swanlab_logger import SwanLabLogger
 from midas.utils.wandb_logger import WandBLogger, create_exp_name
 from midas.utils.resume import resolve_resume, sweep_orphan_deltas
@@ -39,6 +38,11 @@ from midas.utils.reproducibility import (
 )
 import tempfile
 from functools import partial
+from training.evaluation.robocasa_official_policy import (
+    OFFICIAL_POLICY_CONFIG,
+    OFFICIAL_POLICY_MODEL,
+    create_official_policy,
+)
 from training.train_utils_sim import (
     collect_robocasa_vector_batch,
     trajwise_alternating_training_loop_residual,
@@ -153,7 +157,15 @@ def main_residual(variant):
 
     seed_process(variant.seed)
     eval_base_only = variant.get('eval_base_only', False)
+    use_official_policy = variant.get('robocasa_eval_official_policy', False)
     collect_batch = None
+
+    # Match official five-step replanning without changing the model prediction horizon.
+    if use_official_policy and not eval_base_only:
+        variant.chunk_len = 5
+        variant.query_freq = variant.chunk_len
+        print(f"Official RoboCasa prediction horizon: {OFFICIAL_POLICY_MODEL.action_horizon}; "
+              f"execution horizon: {variant.query_freq}")
 
     devices = jax.local_devices()
     num_devices = len(devices)
@@ -528,18 +540,21 @@ def main_residual(variant):
             vlm_seq_len=variant.get('vlm_seq_len', 16),
         )
         print(f"Using ZeroBasePolicy for CartPole (action_dim={variant.action_dim}, chunk_len={variant.chunk_len})")
+    elif use_official_policy:
+        checkpoint_dir = download.maybe_download(variant.pi_05_ckpt_dir)
+        agent_dp = create_official_policy(pathlib.Path(checkpoint_dir), variant.seed)
+        variant.evaluation_policy_config = OFFICIAL_POLICY_CONFIG
+        print(f"Loaded frozen official RoboCasa policy from {checkpoint_dir}")
     else:
         from openpi.training import config as openpi_config
         from openpi.policies import policy_config
-        from openpi.shared import download
         if variant.env == 'libero':
             config = openpi_config.get_config(variant.pi_05_config)
-            checkpoint_dir = download.maybe_download(variant.pi_05_ckpt_dir)
         elif variant.env == 'robocasa':
             config = getattr(variant, '_pi_config', None) or openpi_config.get_config(variant.pi_05_config)
-            checkpoint_dir = download.maybe_download(variant.pi_05_ckpt_dir)
         else:
             raise NotImplementedError()
+        checkpoint_dir = download.maybe_download(variant.pi_05_ckpt_dir)
         
         if collect_batch is not None:
             bc_configs = {
@@ -551,16 +566,10 @@ def main_residual(variant):
                     "pi05_robocasa_bc_prepare_coffee_l25_s29",
             }
             config = openpi_config.get_config(bc_configs[config.name])
-        if variant.get('robocasa_eval_official_policy', False):
-            from training.evaluation.robocasa_official_policy import OFFICIAL_POLICY_CONFIG, create_official_policy
-
-            agent_dp = create_official_policy(pathlib.Path(checkpoint_dir), variant.seed)
-            variant.evaluation_policy_config = OFFICIAL_POLICY_CONFIG
-        else:
-            agent_dp = policy_config.create_trained_policy(
-                config, checkpoint_dir, seed=variant.seed
-            )
-            variant.evaluation_policy_config = config.name
+        agent_dp = policy_config.create_trained_policy(
+            config, checkpoint_dir, seed=variant.seed
+        )
+        variant.evaluation_policy_config = config.name
         print(f"Loaded frozen Pi-0.5 policy from {checkpoint_dir}")
 
     if eval_base_only:
@@ -581,7 +590,6 @@ def main_residual(variant):
     if vlm_base_config:
         from openpi.training import config as openpi_config
         from openpi.policies import policy_config
-        from openpi.shared import download
         from openpi.training.weight_loaders import CheckpointWeightLoader
         vlm_config = openpi_config.get_config(vlm_base_config)
         if not isinstance(vlm_config.weight_loader, CheckpointWeightLoader):
@@ -654,6 +662,7 @@ def main_residual(variant):
 
     if variant.get("eval_only", False):
         from training.train_utils_sim import perform_control_eval_residual
+        variant.predict_a_exec = agent.predict_a_exec
 
         try:
             perform_control_eval_residual(

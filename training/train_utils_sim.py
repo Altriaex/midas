@@ -838,7 +838,9 @@ def collect_robocasa_vector_batch(variant, agent, env, i, agent_dp, convert_acti
         for _ in range(count)
     ]
     query_freq = variant.query_freq
+    use_action_expert_embedding = variant.get("vlm_embedding_dim", 2048) == 1024
     force_zero = (i == 0 and variant.use_zero_residual_initially) or i < variant.bc_warmup_steps
+    policy_seconds = 0.0
     started = time.monotonic()
 
     for step in range(variant.max_timesteps):
@@ -846,9 +848,18 @@ def collect_robocasa_vector_batch(variant, agent, env, i, agent_dp, convert_acti
             # Keep a static policy batch to avoid recompiling as workers finish.
             # Completed slots supply their final observation and are never stepped again.
             policy_input = [obs_to_pi_zero_input(obs, variant) for obs in observations]
-            policy_output = agent_dp.infer_batch(policy_input, return_vlm_embedding=True)
+            if use_action_expert_embedding:
+                query_started = time.monotonic()
+                policy_output = agent_dp.infer_batch(
+                    policy_input, return_action_expert_embedding=True,
+                    action_expert_horizon=query_freq,
+                )
+                policy_seconds += time.monotonic() - query_started
+                embeddings = policy_output["action_expert_embedding"]  # [worker, width]
+            else:
+                policy_output = agent_dp.infer_batch(policy_input, return_vlm_embedding=True)
+                embeddings = policy_output["vlm_embedding"].mean(axis=1)  # [worker, width]
             base_chunks = policy_output["actions"][:, :query_freq, :variant.action_dim]
-            embeddings = policy_output["vlm_embedding"].mean(axis=1)  # [worker, width]
             actor_obs = [
                 _robocasa_chunk_observation(variant, observations[j], base_chunks[j], embeddings[j])
                 for j in range(count)
@@ -896,7 +907,16 @@ def collect_robocasa_vector_batch(variant, agent, env, i, agent_dp, convert_acti
 
     # Match the single-worker replay schema, including the final VLM context.
     final_inputs = [obs_to_pi_zero_input(obs, variant) for obs in observations]
-    final_embeddings = agent_dp.get_prefix_rep_batch(final_inputs).mean(axis=1)
+    if use_action_expert_embedding:
+        terminal_started = time.monotonic()
+        final_embeddings = agent_dp.infer_batch(
+            final_inputs, return_action_expert_embedding=True, action_expert_horizon=query_freq
+        )["action_expert_embedding"]
+        print(f"[RoboCasa action expert] embedding_dim={final_embeddings.shape[1]} "
+              f"policy_queries={step // query_freq + 1} policy_seconds={policy_seconds:.3f} "
+              f"terminal_policy_seconds={time.monotonic() - terminal_started:.3f}")
+    else:
+        final_embeddings = agent_dp.get_prefix_rep_batch(final_inputs).mean(axis=1)
     for j, traj in enumerate(trajectories):
         traj["observations"].append(_robocasa_chunk_observation(
             variant, observations[j], traj["base_actions"][-1], final_embeddings[j]
@@ -913,7 +933,7 @@ def collect_robocasa_vector_batch(variant, agent, env, i, agent_dp, convert_acti
 
 
 def _robocasa_chunk_observation(variant, observation, base_chunk, embedding):
-    # Replay retains a singleton batch and trailing singleton feature channel per worker.
+    # Replay uses the same feature field for prefix and action expert embeddings [1, width, 1].
     result = {
         "pixels": obs_to_img(observation, variant)[np.newaxis, ..., np.newaxis],
         "vlm_embedding": embedding[np.newaxis, ..., np.newaxis],
@@ -956,6 +976,9 @@ def collect_traj_residual(variant, agent, env, i, agent_dp=None, agent_vlm=None)
     chunk_len = variant.chunk_len  # e.g., 10 for Pi-0.5
     predict_a_exec = variant.get('predict_a_exec', False)
     use_vlm_embedding = variant.get('use_vlm_embedding', False)
+    use_action_expert_embedding = (
+        variant.env == 'robocasa' and use_vlm_embedding and variant.get('vlm_embedding_dim', 2048) == 1024
+    )
     # VLM mode and cached-feature mode are mutually exclusive in encode():
     # PixelMultiplexer prioritizes vlm_embedding and silently ignores
     # pixel_features. Suppress the cache compute under VLM mode so we don't
@@ -966,6 +989,8 @@ def collect_traj_residual(variant, agent, env, i, agent_dp=None, agent_vlm=None)
     )
     is_mip_actor = variant.get('actor_arch', 'tanh_gaussian') == 'mip'
     requery_base_policy = variant.get('requery_base_policy', True)
+    if use_action_expert_embedding and not requery_base_policy and query_frequency != chunk_len:
+        raise ValueError('Action expert features require fresh Pi-0.5 actions at each decision')
     actor_pop_base_actions = variant.get('actor_pop_base_actions', False)
     critic_pop_base_actions = variant.get('critic_pop_base_actions', True)
     skip_infer = actor_pop_base_actions and critic_pop_base_actions
@@ -1016,7 +1041,14 @@ def collect_traj_residual(variant, agent, env, i, agent_dp=None, agent_vlm=None)
             assert agent_dp is not None, "Frozen base policy (agent_dp) is required for MIDAS"
             obs_pi_zero = obs_to_pi_zero_input(obs, variant)
             vlm_source = agent_vlm or agent_dp
-            if skip_infer and not force_zero_residual:
+            if use_action_expert_embedding:
+                infer_result = agent_dp.infer(
+                    obs_pi_zero, return_action_expert_embedding=True,
+                    action_expert_horizon=query_frequency,
+                )
+                cached_base_actions = infer_result["actions"][:chunk_len, :variant.action_dim]
+                vlm_hidden_state = infer_result["action_expert_embedding"]
+            elif skip_infer and not force_zero_residual:
                 # After BC warmup: both actor and critic pop base actions, so only
                 # need VLM embedding (no base action generation via infer()).
                 cached_base_actions = np.zeros((chunk_len, variant.action_dim))
@@ -1188,14 +1220,16 @@ def collect_traj_residual(variant, agent, env, i, agent_dp=None, agent_vlm=None)
     # For last obs, we need a base_action - use the last one (will be masked)
     last_base_action = base_action_list[-1] if base_action_list else np.zeros((chunk_len, variant.action_dim))
     if use_vlm_embedding:
-        # Get fresh VLM embedding for last obs (cheap, no action generation)
         obs_pi_zero = obs_to_pi_zero_input(obs, variant)
-        vlm_hidden_state = (agent_vlm or agent_dp).get_prefix_rep(obs_pi_zero)  # (hidden_state, kv_cache)
-        vlm_hidden_state = vlm_hidden_state[0]  # First is hidden state, second is kv_cache (not used)
-        if vlm_hidden_state.ndim == 3 and vlm_hidden_state.shape[0] == 1:
-            vlm_hidden_state = vlm_hidden_state[0]
-        # Mean-pool over sequence tokens → (W,)
-        vlm_hidden_state = np.mean(vlm_hidden_state, axis=0)  # (W,)
+        if use_action_expert_embedding:
+            vlm_hidden_state = agent_dp.infer(
+                obs_pi_zero, return_action_expert_embedding=True, action_expert_horizon=query_frequency
+            )["action_expert_embedding"]
+        else:
+            vlm_hidden_state, _ = (agent_vlm or agent_dp).get_prefix_rep(obs_pi_zero)
+            if vlm_hidden_state.ndim == 3 and vlm_hidden_state.shape[0] == 1:
+                vlm_hidden_state = vlm_hidden_state[0]
+            vlm_hidden_state = np.mean(vlm_hidden_state, axis=0)  # [width]
         obs_dict = {
             'pixels': curr_image[np.newaxis, ..., np.newaxis],
             'vlm_embedding': vlm_hidden_state[np.newaxis, ..., np.newaxis],  # (1, W, 1)
@@ -1305,11 +1339,16 @@ def _perform_control_eval_residual(agent, env, i, variant, wandb_logger, agent_d
     chunk_len = variant.chunk_len
     predict_a_exec = variant.get('predict_a_exec', False)
     use_vlm_embedding = not eval_base_only and variant.get('use_vlm_embedding', False)
+    use_action_expert_embedding = (
+        variant.env == 'robocasa' and use_vlm_embedding and variant.get('vlm_embedding_dim', 2048) == 1024
+    )
     cache_pixel_features = (
         not eval_base_only
         and variant.get('freeze_vision_encoder', False) and not use_vlm_embedding
     )
     requery_base_policy = variant.get('requery_base_policy', True)
+    if use_action_expert_embedding and not requery_base_policy and query_frequency != chunk_len:
+        raise ValueError('Action expert features require fresh Pi-0.5 actions at each decision')
     actor_pop_base_actions = variant.get('actor_pop_base_actions', False)
     critic_pop_base_actions = variant.get('critic_pop_base_actions', True)
     skip_infer = not eval_base_only and actor_pop_base_actions and critic_pop_base_actions
@@ -1417,7 +1456,14 @@ def _perform_control_eval_residual(agent, env, i, variant, wandb_logger, agent_d
                 if not eval_base_only:
                     qpos = obs_to_qpos(obs, variant)
                 obs_pi_zero = obs_to_pi_zero_input(obs, variant)
-                if skip_infer and i != 0:
+                if use_action_expert_embedding:
+                    infer_result = agent_dp.infer(
+                        obs_pi_zero, return_action_expert_embedding=True,
+                        action_expert_horizon=query_frequency,
+                    )
+                    cached_base_actions = infer_result["actions"][:chunk_len, :variant.action_dim]
+                    vlm_hidden_state = infer_result["action_expert_embedding"]
+                elif skip_infer and i != 0:
                     # After initial eval: only need VLM embedding, no base actions
                     cached_base_actions = np.zeros((chunk_len, variant.action_dim))
                     if use_vlm_embedding:

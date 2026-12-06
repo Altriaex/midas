@@ -10,6 +10,7 @@ from openpi.training import config
 
 
 OFFICIAL_POLICY_CONFIG = "pi05_pretrain_human300"
+OFFICIAL_POLICY_MODEL = Pi0Config(pi05=True, max_token_len=200)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -24,7 +25,7 @@ class OfficialRoboCasaDataConfig(config.LeRobotRobocasaDataConfig):
 def create_official_policy(checkpoint_dir: Path, seed: int):
     configuration = config.TrainConfig(
         name=OFFICIAL_POLICY_CONFIG,
-        model=Pi0Config(pi05=True, max_token_len=200),
+        model=OFFICIAL_POLICY_MODEL,
         data=OfficialRoboCasaDataConfig(),
     )
     stats = normalize.load(checkpoint_dir / "assets")

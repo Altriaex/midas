@@ -133,7 +133,8 @@ def _load_episode_data(
     modality_meta: dict,
     dataset_info: dict,
     tasks_df: pd.DataFrame,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, str]:
+    use_right_view: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray, str]:
     """Load a single episode's images, states, actions, and prompt.
 
     Reads raw parquet + video files and reorders state/action from Groot
@@ -147,11 +148,13 @@ def _load_episode_data(
         dataset_info: Parsed info.json dict (contains data_path,
             video_path, chunks_size).
         tasks_df: DataFrame from meta/tasks.jsonl (indexed by task_index).
+        use_right_view: Whether the online policy uses the right agentview.
 
     Returns:
-        Tuple of (agentview_frames, wrist_frames, states, actions, prompt):
+        Tuple of (agentview_frames, wrist_frames, right_frames, states, actions, prompt):
             agentview_frames: (T, H, W, 3) uint8 RGB
             wrist_frames: (T, H, W, 3) uint8 RGB
+            right_frames: (T, H, W, 3) uint8 RGB or None
             states: (T, 16) float64 in OpenPI order
             actions: (T, 12) float64 in OpenPI order
             prompt: task description string
@@ -245,6 +248,23 @@ def _load_episode_data(
         f"frames but parquet has {T} rows for episode {episode_id}"
     )
 
+    # Match the online camera inputs at the same control timestep.
+    right_frames = None
+    if use_right_view:
+        right_video_key = video_meta.get("robot0_agentview_right", {}).get(
+            "original_key", "observation.images.robot0_agentview_right"
+        )
+        right_rel = video_path_pattern.format(
+            episode_chunk=chunk_idx,
+            episode_index=episode_id,
+            video_key=right_video_key,
+        )
+        right_frames = _load_video_frames(dataset_path / right_rel)
+        assert right_frames.shape[0] == T, (
+            f"Right agentview frame count mismatch: video has {right_frames.shape[0]} "
+            f"frames but parquet has {T} rows for episode {episode_id}"
+        )
+
     # --- Prompt ---
     # Determine the annotation column name from modality metadata
     annotation_meta = modality_meta.get("annotation", {})
@@ -275,7 +295,7 @@ def _load_episode_data(
             f"for episode {episode_id}, using empty prompt."
         )
 
-    return agentview_frames, wrist_frames, states, actions, str(prompt)
+    return agentview_frames, wrist_frames, right_frames, states, actions, str(prompt)
 
 
 # ---------------------------------------------------------------------------
@@ -434,6 +454,7 @@ def _groot_obs_to_pi_zero_input(
     wrist_rgb: np.ndarray,
     state: np.ndarray,
     task_description: str,
+    right_rgb: np.ndarray | None = None,
 ) -> dict:
     """Convert dataset observation arrays to Pi-0.5 input format.
 
@@ -445,6 +466,7 @@ def _groot_obs_to_pi_zero_input(
         wrist_rgb: (H, W, 3) uint8 RGB wrist image.
         state: (16,) float — already in OpenPI order.
         task_description: Language instruction.
+        right_rgb: (H, W, 3) uint8 RGB right agentview when enabled.
 
     Returns:
         Dict matching Pi-0.5 input schema.
@@ -459,12 +481,17 @@ def _groot_obs_to_pi_zero_input(
         image_tools.resize_with_pad(wrist_img, 224, 224)
     )
 
-    return {
+    obs = {
         "observation/image": img,
         "observation/wrist_image": wrist_img,
         "observation/state": state,
         "prompt": str(task_description),
     }
+    if right_rgb is not None:
+        obs["observation/image_right"] = image_tools.convert_to_uint8(
+            image_tools.resize_with_pad(np.ascontiguousarray(right_rgb), 224, 224)
+        )
+    return obs
 
 
 def _process_groot_image(
@@ -512,7 +539,7 @@ def _groot_obs_to_replay_obs(
         resize_image: Target image resolution (e.g. 128).
         add_states: Whether to include proprioceptive state.
         use_vlm_embedding: Whether to include VLM embedding.
-        vlm_embedding: (W,) mean-pooled VLM hidden state, required if
+        vlm_embedding: (W,) mean-pooled prefix or action expert feature, required if
             use_vlm_embedding is True.
 
     Returns:
@@ -614,7 +641,8 @@ def load_robocasa_demos_to_buffer(
     )
     actor_pop_base_actions = variant.get('actor_pop_base_actions', False)
     critic_pop_base_actions = variant.get('critic_pop_base_actions', True)
-    skip_infer = actor_pop_base_actions and critic_pop_base_actions
+    use_action_expert_embedding = use_vlm_embedding and variant.get('vlm_embedding_dim', 2048) == 1024
+    skip_infer = actor_pop_base_actions and critic_pop_base_actions and not use_action_expert_embedding
     if cache_pixel_features:
         assert agent is not None and getattr(agent, 'pixel_features_dim', None), (
             "load_robocasa_demos_to_buffer requires agent= with a populated "
@@ -625,10 +653,10 @@ def load_robocasa_demos_to_buffer(
     total_transitions = 0
 
     for ep_idx, episode_id in enumerate(resolved_ids):
-        agentview_frames, wrist_frames, states, actions, prompt = (
+        agentview_frames, wrist_frames, right_frames, states, actions, prompt = (
             _load_episode_data(
                 dataset_path, episode_id, modality_meta, dataset_info,
-                tasks_df,
+                tasks_df, variant.get("robocasa_use_right_view", False),
             )
         )
 
@@ -660,6 +688,7 @@ def load_robocasa_demos_to_buffer(
               f"running Pi-0.5 on {T} timesteps...")
 
         for t in range(T):
+            right_rgb = right_frames[t] if right_frames is not None else None
             if skip_infer:
                 base_actions_all[t] = np.zeros(
                     (chunk_len, action_dim), dtype=np.float32
@@ -667,7 +696,7 @@ def load_robocasa_demos_to_buffer(
                 if use_vlm_embedding:
                     obs_pi = _groot_obs_to_pi_zero_input(
                         agentview_frames[t], wrist_frames[t],
-                        states[t], ep_prompt,
+                        states[t], ep_prompt, right_rgb,
                     )
                     vlm_source = agent_vlm or agent_dp
                     vlm_hs = vlm_source.get_prefix_rep(obs_pi)
@@ -678,13 +707,18 @@ def load_robocasa_demos_to_buffer(
             else:
                 obs_pi = _groot_obs_to_pi_zero_input(
                     agentview_frames[t], wrist_frames[t],
-                    states[t], ep_prompt,
+                    states[t], ep_prompt, right_rgb,
                 )
-                vlm_source = agent_vlm or agent_dp
-                return_vlm = use_vlm_embedding and agent_vlm is None
-                result = agent_dp.infer(
-                    obs_pi, return_vlm_embedding=return_vlm
-                )
+                if use_action_expert_embedding:
+                    result = agent_dp.infer(
+                        obs_pi, return_action_expert_embedding=True,
+                        action_expert_horizon=query_freq,
+                    )
+                    vlm_embeddings_all[t] = result["action_expert_embedding"]
+                else:
+                    vlm_source = agent_vlm or agent_dp
+                    return_vlm = use_vlm_embedding and agent_vlm is None
+                    result = agent_dp.infer(obs_pi, return_vlm_embedding=return_vlm)
                 # The frozen Pi-0.5 policy emits the full RoboCasa action,
                 # while MIDAS may intentionally train a leading subset via
                 # --action_dim. Keep demo observations consistent with the
@@ -692,7 +726,7 @@ def load_robocasa_demos_to_buffer(
                 base_actions_all[t] = result['actions'][
                     :chunk_len, :action_dim
                 ]
-                if use_vlm_embedding:
+                if use_vlm_embedding and not use_action_expert_embedding:
                     if agent_vlm is not None:
                         vlm_hs = vlm_source.get_prefix_rep(obs_pi)
                         vlm_hs = vlm_hs[0]
@@ -852,7 +886,8 @@ def load_robocasa_hdf5_demos_to_buffer(
     """Load RoboCasa demo data from HDF5 into a replay buffer.
 
     Reads flat-layout HDF5 files (episode_NNNNNNN/{image, wrist_image, state,
-    actions, rewards}) and populates a replay buffer with sliding-window
+    actions, rewards}, plus image_right when robocasa_use_right_view is enabled)
+    and populates a replay buffer with sliding-window
     transitions (stride=1).  Uses the robocasa-correct 16-dim state and
     reuses ``_groot_obs_to_pi_zero_input`` / ``_groot_obs_to_replay_obs``.
 
@@ -882,7 +917,8 @@ def load_robocasa_hdf5_demos_to_buffer(
     use_vlm_embedding = variant.get('use_vlm_embedding', False)
     actor_pop_base_actions = variant.get('actor_pop_base_actions', False)
     critic_pop_base_actions = variant.get('critic_pop_base_actions', True)
-    skip_infer = actor_pop_base_actions and critic_pop_base_actions
+    use_action_expert_embedding = use_vlm_embedding and variant.get('vlm_embedding_dim', 2048) == 1024
+    skip_infer = actor_pop_base_actions and critic_pop_base_actions and not use_action_expert_embedding
 
     f = h5py.File(hdf5_path, 'r')
 
@@ -920,6 +956,9 @@ def load_robocasa_hdf5_demos_to_buffer(
         # Load arrays
         agentview_frames = demo_grp['image'][()]        # (T, H, W, 3)
         wrist_frames = demo_grp['wrist_image'][()]      # (T, H, W, 3)
+        right_frames = (
+            demo_grp['image_right'][()] if variant.get('robocasa_use_right_view', False) else None
+        )  # (T, H, W, 3), matching the online camera configuration
         states = demo_grp['state'][()]                  # (T, 16)
         actions = demo_grp['actions'][()]               # (T, action_dim)
         rewards_raw = demo_grp['rewards'][()]            # (T,)
@@ -948,6 +987,7 @@ def load_robocasa_hdf5_demos_to_buffer(
               f'running Pi-0.5 on {T} timesteps...')
 
         for t in range(T):
+            right_rgb = right_frames[t] if right_frames is not None else None
             if skip_infer:
                 base_actions_all[t] = np.zeros(
                     (chunk_len, action_dim), dtype=np.float32
@@ -955,7 +995,7 @@ def load_robocasa_hdf5_demos_to_buffer(
                 if use_vlm_embedding:
                     obs_pi = _groot_obs_to_pi_zero_input(
                         agentview_frames[t], wrist_frames[t],
-                        states[t], task_description,
+                        states[t], task_description, right_rgb,
                     )
                     vlm_source = agent_vlm or agent_dp
                     vlm_hs = vlm_source.get_prefix_rep(obs_pi)
@@ -966,15 +1006,20 @@ def load_robocasa_hdf5_demos_to_buffer(
             else:
                 obs_pi = _groot_obs_to_pi_zero_input(
                     agentview_frames[t], wrist_frames[t],
-                    states[t], task_description,
+                    states[t], task_description, right_rgb,
                 )
-                vlm_source = agent_vlm or agent_dp
-                return_vlm = use_vlm_embedding and agent_vlm is None
-                result = agent_dp.infer(
-                    obs_pi, return_vlm_embedding=return_vlm
-                )
+                if use_action_expert_embedding:
+                    result = agent_dp.infer(
+                        obs_pi, return_action_expert_embedding=True,
+                        action_expert_horizon=query_freq,
+                    )
+                    vlm_embeddings_all[t] = result["action_expert_embedding"]
+                else:
+                    vlm_source = agent_vlm or agent_dp
+                    return_vlm = use_vlm_embedding and agent_vlm is None
+                    result = agent_dp.infer(obs_pi, return_vlm_embedding=return_vlm)
                 base_actions_all[t] = result['actions'][:chunk_len, :action_dim]
-                if use_vlm_embedding:
+                if use_vlm_embedding and not use_action_expert_embedding:
                     if agent_vlm is not None:
                         vlm_hs = vlm_source.get_prefix_rep(obs_pi)
                         vlm_hs = vlm_hs[0]
