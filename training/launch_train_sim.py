@@ -148,6 +148,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--demo_hdf5_path", default="")
     parser.add_argument("--num_demos", default=-1, type=int)
     parser.add_argument("--demo_buffer_path", default="")
+    parser.add_argument(
+        "--robocasa_skip_demo_preload",
+        action="store_true",
+        help="Start a fresh RoboCasa run without seeding replay from demonstrations.",
+    )
     parser.add_argument("--demo_bc_warmup_utd", default=-1, type=int)
 
     parser.add_argument("--use_vlm_embedding", default=0, type=int)

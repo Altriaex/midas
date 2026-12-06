@@ -721,6 +721,8 @@ def main_residual(variant):
 
     if resume_info is not None:
         print("Resuming: skipping demo pre-seeding (restored buffer already contains it).")
+    elif variant.env == "robocasa" and variant.get("robocasa_skip_demo_preload", False):
+        print("RoboCasa demo preloading disabled; starting from empty replay.")
     elif demo_buffer_path and os.path.exists(demo_buffer_path):
         print(f"Restoring demo buffer from {demo_buffer_path}")
         replay_buffer.restore(demo_buffer_path)
