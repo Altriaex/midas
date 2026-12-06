@@ -1,0 +1,22 @@
+"""Create native RoboCasa target environments in Tianshou subprocesses."""
+
+from functools import partial
+
+import gymnasium
+from robocasa.wrappers import gym_wrapper  # noqa: F401 - register RoboCasa environments
+from tianshou.env import SubprocVectorEnv
+
+from midas.utils.reproducibility import seed_process
+
+
+def _make_target_env(env_name: str, seed: int) -> gymnasium.Env:
+    seed_process(seed)
+    return gymnasium.make(f"robocasa/{env_name}", split="target", seed=seed)
+
+
+def make_robocasa_target_vector_env(
+    env_name: str, seed: int, num_envs: int
+) -> SubprocVectorEnv:
+    """Create target workers with native resets and the same seed."""
+    make_worker = partial(_make_target_env, env_name, seed)
+    return SubprocVectorEnv([make_worker] * num_envs)
