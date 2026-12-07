@@ -158,10 +158,11 @@ def main_residual(variant):
     seed_process(variant.seed)
     eval_base_only = variant.get('eval_base_only', False)
     use_official_policy = variant.get('robocasa_eval_official_policy', False)
+    native_target = variant.get('robocasa_native_target', False)
     collect_batch = None
 
     # Match official five-step replanning without changing the model prediction horizon.
-    if use_official_policy and not eval_base_only:
+    if native_target or (use_official_policy and not eval_base_only):
         variant.chunk_len = 5
         variant.query_freq = variant.chunk_len
         print(f"Official RoboCasa prediction horizon: {OFFICIAL_POLICY_MODEL.action_horizon}; "
@@ -322,13 +323,9 @@ def main_residual(variant):
         import gymnasium
         from robocasa.utils.dataset_registry import TASK_SET_REGISTRY
         from robocasa.utils.dataset_registry_utils import get_task_horizon
-        import robocasa.wrappers.gym_wrapper  # registers robocasa/ gymnasium envs
-
-        # Load pi config early to read scene restriction for env creation
-        from openpi.training import config as openpi_config
-        variant._pi_config = openpi_config.get_config(variant.pi_05_config)
-        reset_config = variant.get('robocasa_eval_reset_config') or variant.pi_05_config
-        pi_data_config = openpi_config.get_config(reset_config).data
+        from robocasa.utils.env_utils import convert_action
+        from training.robocasa_target_vector_env import make_robocasa_target_env
+        from training.robocasa_vector_env import make_robocasa_env, make_robocasa_vector_env
 
         # Resolve robocasa_env_name: may be a task set name or a direct env name
         robocasa_env_name = variant.robocasa_env_name
@@ -342,96 +339,111 @@ def main_residual(variant):
             robocasa_env_name = resolved_names[0]
         variant.robocasa_env_name_resolved = robocasa_env_name
 
-        # Build env kwargs with scene restriction from pi config
-        env_kwargs = {"seed": variant.seed}
-        if hasattr(pi_data_config, 'layout_and_style_ids') and pi_data_config.layout_and_style_ids is not None:
-            env_kwargs["split"] = None
-            env_kwargs["layout_and_style_ids"] = pi_data_config.layout_and_style_ids
-        else:
-            env_kwargs["split"] = variant.robocasa_split
-
         num_envs = variant.get("robocasa_num_envs", 0)
-        env = None if num_envs else gymnasium.make(f"robocasa/{robocasa_env_name}", **env_kwargs)
-        eval_env_kwargs = dict(env_kwargs)
-        eval_env_kwargs["seed"] = variant.seed + EVAL_SEED_OFFSET
-        eval_env = gymnasium.make(
-            f"robocasa/{robocasa_env_name}",
-            **eval_env_kwargs,
-        )
-        initial_env = eval_env if num_envs else env
-        obs, info = initial_env.reset()
+        if native_target:
+            # Let RoboCasa choose scenes and instructions independently at each reset.
+            make_env = partial(make_robocasa_target_env, robocasa_env_name)
+            env = make_robocasa_vector_env(make_env, variant.seed, num_envs) if num_envs else None
+            eval_env = make_env(seed=variant.seed + EVAL_SEED_OFFSET)
+            seed_process(variant.seed)
+            variant.task_description = robocasa_env_name
+            variant.robocasa_eval_setup = {"split": "target", "reset_mode": "native"}
+        else:
+            # Load the task configuration only for the fixed-scene path.
+            from openpi.training import config as openpi_config
+            variant._pi_config = openpi_config.get_config(variant.pi_05_config)
+            reset_config = variant.get('robocasa_eval_reset_config') or variant.pi_05_config
+            pi_data_config = openpi_config.get_config(reset_config).data
 
-        # Verify env accepted the scene restriction
-        if "layout_and_style_ids" in env_kwargs:
-            requested = set(map(tuple, env_kwargs["layout_and_style_ids"]))
-            env_ids = getattr(initial_env.unwrapped, "layout_and_style_ids", None)
-            if env_ids is not None:
-                actual = set(map(tuple, env_ids))
-                assert actual == requested, (
-                    f"Env scene restriction mismatch: requested {requested}, "
-                    f"but env has {actual}. Check that the RoboCasa gym wrapper "
-                    f"supports the layout_and_style_ids kwarg."
-                )
+            # Build env kwargs with scene restriction from pi config
+            env_kwargs = {"seed": variant.seed}
+            if hasattr(pi_data_config, 'layout_and_style_ids') and pi_data_config.layout_and_style_ids is not None:
+                env_kwargs["split"] = None
+                env_kwargs["layout_and_style_ids"] = pi_data_config.layout_and_style_ids
             else:
-                print(
-                    "WARNING: Cannot verify env scene restriction — "
-                    "env.unwrapped.layout_and_style_ids not found. "
-                    "Ensure the RoboCasa wrapper applies the restriction."
+                env_kwargs["split"] = variant.robocasa_split
+
+            env = None if num_envs else gymnasium.make(f"robocasa/{robocasa_env_name}", **env_kwargs)
+            eval_env_kwargs = dict(env_kwargs)
+            eval_env_kwargs["seed"] = variant.seed + EVAL_SEED_OFFSET
+            eval_env = gymnasium.make(
+                f"robocasa/{robocasa_env_name}",
+                **eval_env_kwargs,
+            )
+            initial_env = eval_env if num_envs else env
+            obs, info = initial_env.reset()
+
+            # Verify env accepted the scene restriction
+            if "layout_and_style_ids" in env_kwargs:
+                requested = set(map(tuple, env_kwargs["layout_and_style_ids"]))
+                env_ids = getattr(initial_env.unwrapped, "layout_and_style_ids", None)
+                if env_ids is not None:
+                    actual = set(map(tuple, env_ids))
+                    assert actual == requested, (
+                        f"Env scene restriction mismatch: requested {requested}, "
+                        f"but env has {actual}. Check that the RoboCasa gym wrapper "
+                        f"supports the layout_and_style_ids kwarg."
+                    )
+                else:
+                    print(
+                        "WARNING: Cannot verify env scene restriction — "
+                        "env.unwrapped.layout_and_style_ids not found. "
+                        "Ensure the RoboCasa wrapper applies the restriction."
+                    )
+            variant.task_description = obs["annotation.human.task_description"]
+
+            # Construct independent reset controllers for online and evaluation
+            # environments. They use distinct streams but the same reset distribution.
+            eval_init_mode = getattr(pi_data_config, 'eval_init_mode', None)
+            eval_controller = None
+            variant.robocasa_eval_setup = {
+                'config': reset_config,
+                'reset_mode': eval_init_mode or 'random',
+                'layout_and_style_ids': pi_data_config.layout_and_style_ids,
+            }
+            if eval_init_mode is not None:
+                from training.robocasa_eval_reset import RoboCasaEvalResetController
+                dataset_path = pathlib.Path(
+                    getattr(pi_data_config, "eval_dataset_path", None)
+                    or pi_data_config.data_dirs[0]["path"]
                 )
-        variant.task_description = obs["annotation.human.task_description"]
+                robot_pose_noise = getattr(variant, "robocasa_eval_robot_pose_noise", None)
+                if robot_pose_noise is None:
+                    robot_pose_noise = getattr(pi_data_config, "eval_robot_pose_noise", 0.0)
+                object_pose_noise = getattr(variant, "robocasa_eval_object_pose_noise", None)
+                if object_pose_noise is None:
+                    object_pose_noise = getattr(pi_data_config, "eval_object_pose_noise", 0.0)
+                object_ori_noise = getattr(variant, "robocasa_eval_object_ori_noise", None)
+                if object_ori_noise is None:
+                    object_ori_noise = getattr(pi_data_config, "eval_object_ori_noise", 0.0)
 
-        # Construct independent reset controllers for online and evaluation
-        # environments. They use distinct streams but the same reset distribution.
-        eval_init_mode = getattr(pi_data_config, 'eval_init_mode', None)
-        eval_controller = None
-        variant.robocasa_eval_setup = {
-            'config': reset_config,
-            'reset_mode': eval_init_mode or 'random',
-            'layout_and_style_ids': pi_data_config.layout_and_style_ids,
-        }
-        if eval_init_mode is not None:
-            from training.robocasa_eval_reset import RoboCasaEvalResetController
-            dataset_path = pathlib.Path(
-                getattr(pi_data_config, "eval_dataset_path", None)
-                or pi_data_config.data_dirs[0]["path"]
-            )
-            robot_pose_noise = getattr(variant, "robocasa_eval_robot_pose_noise", None)
-            if robot_pose_noise is None:
-                robot_pose_noise = getattr(pi_data_config, "eval_robot_pose_noise", 0.0)
-            object_pose_noise = getattr(variant, "robocasa_eval_object_pose_noise", None)
-            if object_pose_noise is None:
-                object_pose_noise = getattr(pi_data_config, "eval_object_pose_noise", 0.0)
-            object_ori_noise = getattr(variant, "robocasa_eval_object_ori_noise", None)
-            if object_ori_noise is None:
-                object_ori_noise = getattr(pi_data_config, "eval_object_ori_noise", 0.0)
-
-            reset_kwargs = dict(
-                dataset_path=dataset_path,
-                eval_init_mode=eval_init_mode,
-                layout_and_style_ids=pi_data_config.layout_and_style_ids,
-                eval_pool_episode_ids=pi_data_config.eval_pool_episode_ids,
-                eval_pool_fixture_refs=pi_data_config.eval_pool_fixture_refs,
-                eval_pool_object_categories=pi_data_config.eval_pool_object_categories,
-                keep_robot_pose=pi_data_config.eval_keep_robot_pose,
-                robot_pose_noise=robot_pose_noise,
-                object_pose_noise=object_pose_noise,
-                object_ori_noise=object_ori_noise,
-            )
-            eval_controller = RoboCasaEvalResetController(**reset_kwargs, rng_seed=variant.seed)
-            evaluation_reset_controller = RoboCasaEvalResetController(
-                **reset_kwargs, rng_seed=variant.seed + EVAL_SEED_OFFSET
-            )
-            if env is not None:
-                env.unwrapped._eval_reset_controller = eval_controller
-            eval_env.unwrapped._eval_reset_controller = evaluation_reset_controller
-            variant.robocasa_eval_setup.update(
-                dataset_path=str(dataset_path),
-                episode_ids=evaluation_reset_controller._pool_ids,
-                keep_robot_pose=evaluation_reset_controller._keep_robot_pose,
-                robot_pose_noise=evaluation_reset_controller._robot_pose_noise,
-                object_pose_noise=evaluation_reset_controller._object_pose_noise,
-                object_ori_noise=evaluation_reset_controller._object_ori_noise,
-            )
+                reset_kwargs = dict(
+                    dataset_path=dataset_path,
+                    eval_init_mode=eval_init_mode,
+                    layout_and_style_ids=pi_data_config.layout_and_style_ids,
+                    eval_pool_episode_ids=pi_data_config.eval_pool_episode_ids,
+                    eval_pool_fixture_refs=pi_data_config.eval_pool_fixture_refs,
+                    eval_pool_object_categories=pi_data_config.eval_pool_object_categories,
+                    keep_robot_pose=pi_data_config.eval_keep_robot_pose,
+                    robot_pose_noise=robot_pose_noise,
+                    object_pose_noise=object_pose_noise,
+                    object_ori_noise=object_ori_noise,
+                )
+                eval_controller = RoboCasaEvalResetController(**reset_kwargs, rng_seed=variant.seed)
+                evaluation_reset_controller = RoboCasaEvalResetController(
+                    **reset_kwargs, rng_seed=variant.seed + EVAL_SEED_OFFSET
+                )
+                if env is not None:
+                    env.unwrapped._eval_reset_controller = eval_controller
+                eval_env.unwrapped._eval_reset_controller = evaluation_reset_controller
+                variant.robocasa_eval_setup.update(
+                    dataset_path=str(dataset_path),
+                    episode_ids=evaluation_reset_controller._pool_ids,
+                    keep_robot_pose=evaluation_reset_controller._keep_robot_pose,
+                    robot_pose_noise=evaluation_reset_controller._robot_pose_noise,
+                    object_pose_noise=evaluation_reset_controller._object_pose_noise,
+                    object_ori_noise=evaluation_reset_controller._object_ori_noise,
+                )
 
         task_horizon = get_task_horizon(robocasa_env_name)
         horizon = int(task_horizon * variant.robocasa_horizon_scale)
@@ -450,14 +462,17 @@ def main_residual(variant):
                 f"environment action dimension ({env_action_dim})"
             )
         variant.env_action_dim = env_action_dim
-        if num_envs:
-            from robocasa.utils.env_utils import convert_action
-            from training.robocasa_vector_env import make_robocasa_vector_env
-
+        if native_target:
+            variant.robocasa_eval_setup["horizon"] = horizon
+            print(f"RoboCasa split=target, reset_mode=native, training_workers={num_envs}, "
+                  f"eval_seed={variant.seed + EVAL_SEED_OFFSET}")
+        elif num_envs:
             if eval_init_mode != "exact_state_replay":
                 raise ValueError("Vector RoboCasa training requires exact-state replay")
             env_kwargs.pop("seed")
-            env = make_robocasa_vector_env(robocasa_env_name, env_kwargs, reset_kwargs, variant.seed, num_envs)
+            make_env = partial(make_robocasa_env, robocasa_env_name, env_kwargs, reset_kwargs)
+            env = make_robocasa_vector_env(make_env, variant.seed, num_envs)
+        if num_envs:
             collect_batch = partial(collect_robocasa_vector_batch, convert_action=convert_action)
         print(f"RoboCasa env: {robocasa_env_name}, horizon={horizon}, "
               f"action_dim={variant.action_dim}/{env_action_dim}, "
@@ -721,7 +736,7 @@ def main_residual(variant):
 
     if resume_info is not None:
         print("Resuming: skipping demo pre-seeding (restored buffer already contains it).")
-    elif variant.env == "robocasa" and variant.get("robocasa_skip_demo_preload", False):
+    elif native_target or (variant.env == "robocasa" and variant.get("robocasa_skip_demo_preload", False)):
         print("RoboCasa demo preloading disabled; starting from empty replay.")
     elif demo_buffer_path and os.path.exists(demo_buffer_path):
         print(f"Restoring demo buffer from {demo_buffer_path}")

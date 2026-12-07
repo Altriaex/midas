@@ -1,4 +1,4 @@
-"""Construct synchronous RoboCasa workers with independent exact-replay controllers."""
+"""Construct synchronous RoboCasa workers with independent RNG and camera tracking."""
 
 import os
 from functools import partial
@@ -102,28 +102,30 @@ class RoboCasaVectorEnv(SubprocVectorEnv):
             self.set_env_attr("_midas_pending_rng_state", state, id=index)
 
 
-def make_robocasa_env(
-    env_name, env_kwargs, reset_kwargs, seed, *, egl_device_id=None, profile_cameras=False
-):
-    """Create the worker's simulator and reset controller using its own seed."""
-    if egl_device_id is not None:
-        os.environ["MUJOCO_EGL_DEVICE_ID"] = egl_device_id
-    seed_process(seed)
+def make_robocasa_env(env_name, env_kwargs, reset_kwargs, *, seed, track_control_camera_renders):
+    """Create a fixed-scene environment with its own exact-replay controller."""
     controller = RoboCasaEvalResetController(**reset_kwargs, rng_seed=seed)
-    env = gymnasium.make(
+    return gymnasium.make(
         f"robocasa/{env_name}",
         **env_kwargs,
         seed=seed,
         eval_reset_controller=controller,
-        track_control_camera_renders=profile_cameras,
+        track_control_camera_renders=track_control_camera_renders,
     )
+
+
+def _make_worker(make_env, seed, egl_device_id, profile_cameras):
+    if egl_device_id is not None:
+        os.environ["MUJOCO_EGL_DEVICE_ID"] = egl_device_id
+    seed_process(seed)
+    env = make_env(seed=seed, track_control_camera_renders=profile_cameras)
     if egl_device_id is not None:
         print(f"[RoboCasa EGL worker] seed={seed} pid={os.getpid()} egl_device={egl_device_id}", flush=True)
     return _WorkerRNG(env, profile_cameras=profile_cameras)
 
 
-def make_robocasa_vector_env(env_name, env_kwargs, reset_kwargs, seed, num_envs):
-    """Give Tianshou synchronous worker factories without constructing parent simulators."""
+def make_robocasa_vector_env(make_env, seed, num_envs):
+    """Create synchronous workers with one training seed per worker."""
     configured_devices = os.environ.get("MIDAS_ROBOCASA_EGL_DEVICES")
     egl_devices = [None]
     if configured_devices is not None:
@@ -135,10 +137,8 @@ def make_robocasa_vector_env(env_name, env_kwargs, reset_kwargs, seed, num_envs)
         raise ValueError("MIDAS_ROBOCASA_CAMERA_MODE must be every_step or on_query")
     factories = [
         partial(
-            make_robocasa_env,
-            env_name,
-            env_kwargs,
-            reset_kwargs,
+            _make_worker,
+            make_env,
             seed + index,
             egl_device_id=egl_devices[index % len(egl_devices)],
             profile_cameras=camera_mode is not None,

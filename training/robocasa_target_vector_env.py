@@ -9,14 +9,22 @@ from tianshou.env import SubprocVectorEnv
 from midas.utils.reproducibility import seed_process
 
 
-def _make_target_env(env_name: str, seed: int) -> gymnasium.Env:
+def make_robocasa_target_env(
+    env_name: str, seed: int, track_control_camera_renders: bool = False
+) -> gymnasium.Env:
+    """Create the native target simulator without an external reset controller."""
     seed_process(seed)
-    return gymnasium.make(f"robocasa/{env_name}", split="target", seed=seed)
+    return gymnasium.make(
+        f"robocasa/{env_name}",
+        split="target",
+        seed=seed,
+        track_control_camera_renders=track_control_camera_renders,
+    )
 
 
 def make_robocasa_target_vector_env(
     env_name: str, seed: int, num_envs: int
 ) -> SubprocVectorEnv:
     """Create target workers with native resets and the same seed."""
-    make_worker = partial(_make_target_env, env_name, seed)
+    make_worker = partial(make_robocasa_target_env, env_name, seed)
     return SubprocVectorEnv([make_worker] * num_envs)

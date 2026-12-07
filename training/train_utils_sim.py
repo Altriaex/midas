@@ -42,6 +42,7 @@ from midas.utils.snapshots import (
     _atomic_save,
     _maybe_save_buffer_delta,
     _seed_snapshot_state_from_resume,
+    write_json_manifest,
 )
 from flax.core import frozen_dict
 
@@ -424,6 +425,7 @@ def trajwise_alternating_training_loop_residual(
     total_env_steps = start_total_env_steps
     total_online_chunks = start_online_chunks
     online_chunk_limit = variant.get('robocasa_max_online_chunks', None)
+    native_target = variant.get('robocasa_native_target', False)
 
     i = start_step
 
@@ -446,9 +448,10 @@ def trajwise_alternating_training_loop_residual(
               f'critic_updates={bc_warmup_num_critic_updates}, '
               f'actor_updates={bc_warmup_num_actor_updates}')
     
-    wandb_logger.log({'num_online_samples': 0}, step=i)
-    wandb_logger.log({'num_online_trajs': 0}, step=i)
-    wandb_logger.log({'env_steps': 0}, step=i)
+    if not (native_target and is_resumed):
+        wandb_logger.log({'num_online_samples': 0}, step=i)
+        wandb_logger.log({'num_online_trajs': 0}, step=i)
+        wandb_logger.log({'env_steps': 0}, step=i)
 
     # Demo BC warmup: if buffer was pre-seeded with demo data, run BC updates
     # over all demo transitions before any online collection.
@@ -494,6 +497,12 @@ def trajwise_alternating_training_loop_residual(
     checkpoint_interval = variant.checkpoint_interval
     keep_interval = variant.get('keep_checkpoint_interval', None)
     milestone_spacing = keep_interval // checkpoint_interval if keep_interval and checkpoint_interval > 0 else None
+    last_eval_step = None
+    if native_target and perform_control_evals and not is_resumed:
+        print('Performing evaluation for initial checkpoint...')
+        perform_control_eval_residual(agent, eval_env, i, variant, wandb_logger, agent_dp)
+        last_eval_step = i
+
     # A resumed run starts at the saved batch boundary, including every threshold it crossed.
     last_checkpoint_index = i // checkpoint_interval if checkpoint_interval > 0 else 0
     if collect_batch is not None and not is_resumed and training_finished():
@@ -504,7 +513,6 @@ def trajwise_alternating_training_loop_residual(
             checkpoint_index=last_checkpoint_index or None, final_checkpoint=True,
             total_online_chunks=total_online_chunks,
         )
-        return
 
     grouped_updates = variant.get("robocasa_group_updates", False)
     if grouped_updates:
@@ -562,7 +570,7 @@ def trajwise_alternating_training_loop_residual(
 
             if len(online_replay_buffer) > variant.start_online_updates:
                 # Evaluate the untrained residual before the first update.
-                if i == demo_bc_steps:
+                if not native_target and i == demo_bc_steps:
                     print('Performing evaluation for initial checkpoint...')
                     if perform_control_evals:
                         eval_started = time.monotonic()
@@ -689,6 +697,7 @@ def trajwise_alternating_training_loop_residual(
                             eval_started = time.monotonic()
                             perform_control_eval_residual(agent, eval_env, i, variant, wandb_logger, agent_dp, agent_vlm=agent_vlm)
                             eval_seconds += time.monotonic() - eval_started
+                            last_eval_step = i
 
                     if collect_batch is None and variant.checkpoint_interval != -1 and i % variant.checkpoint_interval == 0:
                         _save_resume_snapshot(
@@ -747,6 +756,13 @@ def trajwise_alternating_training_loop_residual(
                 print("[MIDAS vector cycle] " + json.dumps(record), flush=True)
                 vector_batches += 1
                 vector_update_seen |= i > before_updates
+
+    # Save the final vector snapshot before evaluating so an interrupted evaluation can resume.
+    if native_target and perform_control_evals:
+        perform_control_eval_residual(
+            agent, eval_env, i, variant, wandb_logger, agent_dp, final_checkpoint=True,
+            reuse_completed=i == last_eval_step or (is_resumed and i == start_step),
+        )
 
 
 def add_online_data_to_buffer_residual(variant, traj, online_replay_buffer, success_replay_buffer=None):
@@ -1289,7 +1305,9 @@ def collect_traj_residual(variant, agent, env, i, agent_dp=None, agent_vlm=None)
     }
 
 
-def perform_control_eval_residual(agent, env, i, variant, wandb_logger, agent_dp=None, agent_vlm=None):
+def perform_control_eval_residual(
+    agent, env, i, variant, wandb_logger, agent_dp=None, agent_vlm=None, **evaluation_options,
+):
     """Run evaluation on an isolated, repeatable random stream.
 
     The frozen policy is intentionally shared with training because loading a
@@ -1313,7 +1331,7 @@ def perform_control_eval_residual(agent, env, i, variant, wandb_logger, agent_dp
         if agent_vlm is not None and agent_vlm is not agent_dp:
             seed_component(agent_vlm, eval_seed + 2)
         return _perform_control_eval_residual(
-            agent, env, i, variant, wandb_logger, agent_dp, agent_vlm
+            agent, env, i, variant, wandb_logger, agent_dp, agent_vlm, **evaluation_options,
         )
     finally:
         if agent_vlm is not None and agent_vlm is not agent_dp:
@@ -1322,7 +1340,10 @@ def perform_control_eval_residual(agent, env, i, variant, wandb_logger, agent_dp
         restore_process_rng_state(process_state)
 
 
-def _perform_control_eval_residual(agent, env, i, variant, wandb_logger, agent_dp=None, agent_vlm=None):
+def _perform_control_eval_residual(
+    agent, env, i, variant, wandb_logger, agent_dp=None, agent_vlm=None,
+    final_checkpoint=False, reuse_completed=False,
+):
     """Evaluate MIDAS or, with eval_base_only, the frozen base policy alone.
     
     Uses the same logic as collect_traj_residual but without exploration noise.
@@ -1353,7 +1374,27 @@ def _perform_control_eval_residual(agent, env, i, variant, wandb_logger, agent_d
     critic_pop_base_actions = variant.get('critic_pop_base_actions', True)
     skip_infer = not eval_base_only and actor_pop_base_actions and critic_pop_base_actions
 
-    output_dir = Path(variant.output_dir).expanduser() if variant.get('output_dir') else None
+    native_training = variant.get("robocasa_native_target", False) and not variant.get("eval_only", False)
+    if native_training:
+        output_dir = Path(variant.outputdir) / "eval" / variant.robocasa_env_name_resolved / f"step_{i}"
+    else:
+        output_dir = Path(variant.output_dir).expanduser() if variant.get("output_dir") else None
+
+    checkpoint = None
+    if final_checkpoint:
+        checkpoint = str(Path(variant.outputdir) / f"checkpoint{i}")
+        summary = output_dir / "summary.json"
+        if reuse_completed and summary.is_file() and (output_dir / "summary.csv").is_file():
+            with summary.open(encoding="utf-8") as handle:
+                completed = json.load(handle)
+            if completed.get("learner_step") == i and completed["episodes"] == variant.eval_episodes:
+                if completed.get("checkpoint") != checkpoint:
+                    completed["checkpoint"] = checkpoint
+                    write_json_manifest(completed, summary)
+                print(f"[Eval] Final checkpoint at learner step {i} uses completed results in {output_dir}")
+                return
+        print(f"[Eval] Evaluating final checkpoint at learner step {i}")
+
     videos_dir = output_dir / 'videos' if output_dir is not None else None
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -1636,7 +1677,10 @@ def _perform_control_eval_residual(agent, env, i, variant, wandb_logger, agent_d
         if variant.env == 'robocasa':
             episode_rows[-1].update(
                 task_description=variant.task_description,
-                reset_mode=reset_info.get('reset_mode', 'random'),
+                reset_mode=reset_info.get(
+                    'reset_mode', variant.robocasa_eval_setup['reset_mode']
+                    if variant.get('robocasa_native_target', False) else 'random',
+                ),
             )
                 
         print(f'Rollout {rollout_id}: {episode_return=}, Success: {is_success}')
@@ -1734,9 +1778,17 @@ def _perform_control_eval_residual(agent, env, i, variant, wandb_logger, agent_d
         }
         if variant.env == 'robocasa':
             metadata['robocasa_eval_setup'] = variant.get('robocasa_eval_setup')
-        with (output_dir / 'summary.json').open('w', encoding='utf-8') as handle:
-            json.dump(metadata, handle, indent=2)
-            handle.write('\n')
+        if native_training:
+            metadata.update(
+                learner_step=i,
+                policy='base' if i == 0 else 'actor',
+                checkpoint=checkpoint,
+            )
+            write_json_manifest(metadata, output_dir / 'summary.json')
+        else:
+            with (output_dir / 'summary.json').open('w', encoding='utf-8') as handle:
+                json.dump(metadata, handle, indent=2)
+                handle.write('\n')
         print(f'[Eval] summary: {summary_path}')
 
     print(summary_str)

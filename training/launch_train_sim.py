@@ -174,6 +174,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--robocasa_group_updates", action="store_true")
     parser.add_argument("--robocasa_split", default="target")
     parser.add_argument(
+        "--robocasa_native_target",
+        action="store_true",
+        help="Use native RoboCasa target resets and the official frozen policy without demonstrations.",
+    )
+    parser.add_argument(
         "--robocasa_eval_reset_config",
         default=None,
         help="OpenPI task configuration supplying the shared RoboCasa evaluation reset distribution.",
@@ -281,6 +286,17 @@ def parse_args(argv: list[str] | None = None):
             parser.error("--eval_base_only requires 0 < --query_freq <= --chunk_len")
     if variant.resume_dir and variant.restore_checkpoint_path:
         parser.error("--resume_dir and --restore_checkpoint_path are mutually exclusive")
+    if variant.robocasa_native_target:
+        if variant.env != "robocasa" or variant.robocasa_split != "target":
+            parser.error("--robocasa_native_target requires RoboCasa with --robocasa_split target")
+        if variant.robocasa_eval_reset_config:
+            parser.error("--robocasa_native_target uses native resets without --robocasa_eval_reset_config")
+        if variant.action_dim > 0 and variant.action_dim != 12:
+            parser.error("--robocasa_native_target requires all 12 action dimensions")
+        if not variant.eval_only and variant.robocasa_num_envs < 2:
+            parser.error("--robocasa_native_target training requires at least two online RoboCasa workers")
+        variant.robocasa_eval_official_policy = True
+        variant.robocasa_use_right_view = True
     official_midas = variant.robocasa_eval_official_policy and not variant.eval_base_only
     if variant.robocasa_eval_official_policy and variant.env != "robocasa":
         parser.error("--robocasa_eval_official_policy requires RoboCasa")
@@ -291,7 +307,7 @@ def parse_args(argv: list[str] | None = None):
             "Official RoboCasa MiDAS requires --use_vlm_embedding 1 "
             "--vlm_embedding_dim 1024 from the same frozen policy"
         )
-    if variant.env != "cartpole" and not variant.pi_05_config:
+    if variant.env != "cartpole" and not variant.robocasa_native_target and not variant.pi_05_config:
         parser.error("--pi_05_config is required for LIBERO and RoboCasa")
     if variant.env != "cartpole" and not variant.pi_05_ckpt_dir:
         parser.error("--pi_05_ckpt_dir is required for LIBERO and RoboCasa")
