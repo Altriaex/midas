@@ -342,12 +342,13 @@ def _sample_actor_batch(
 
 
 def _grouped_rollout_metrics(variant, agent, start_step, num_steps, sample_mixed, sample_bc, eval_interval):
-    """Stage updates until the next optimizer-mode or evaluation boundary."""
+    """Stage half a rollout at a time, respecting optimizer and evaluation boundaries."""
     end = start_step + num_steps
+    midpoint = start_step + (num_steps + 1) // 2
     step = start_step
     while step < end:
         in_bc_warmup = step < variant.bc_warmup_steps
-        group_end = end
+        group_end = midpoint if step < midpoint else end
         if eval_interval:
             group_end = min(group_end, (step // eval_interval + 1) * eval_interval)
         if in_bc_warmup:
@@ -360,6 +361,7 @@ def _grouped_rollout_metrics(variant, agent, start_step, num_steps, sample_mixed
             actor_updates = variant.num_actor_updates
             sample_actor = sample_mixed
 
+        # Stage the current segment in [learner step, update, batch, ...] order.
         chunks = group_end - step
         first = sample_mixed()
         critic_batches = jax.tree.map(
@@ -380,10 +382,13 @@ def _grouped_rollout_metrics(variant, agent, start_step, num_steps, sample_mixed
                         batches, batch,
                     )
 
+        # Release staged inputs before preparing the next segment.
+        del first, batch, batches
         metrics = agent.update_rollout((critic_batches, actor_batches), in_bc_warmup=in_bc_warmup)
         del critic_batches, actor_batches
         for index in range(chunks):
             yield jax.tree.map(lambda values: values[index], metrics)
+        del metrics
         step = group_end
 
 
@@ -803,9 +808,7 @@ def add_online_data_to_buffer_residual(variant, traj, online_replay_buffer, succ
         obs['base_action'] = base_actions[t][..., np.newaxis]  # (chunk_len, action_dim, 1)
         if t < episode_len - 1:
             next_obs['base_action'] = base_actions[t + 1][..., np.newaxis]
-        else:
-            # Last step: use same base_action (will be masked anyway)
-            next_obs['base_action'] = base_actions[t][..., np.newaxis]
+        # The terminal observation already contains its own policy context.
         
         if not variant.add_states:
             obs.pop('state', None)
@@ -854,6 +857,9 @@ def collect_robocasa_vector_batch(variant, agent, env, i, agent_dp, convert_acti
         for _ in range(count)
     ]
     query_freq = variant.query_freq
+    preserve_base_tail = (
+        variant.get("robocasa_native_target", False) and variant.action_dim < variant.env_action_dim
+    )
     use_action_expert_embedding = variant.get("vlm_embedding_dim", 2048) == 1024
     force_zero = (i == 0 and variant.use_zero_residual_initially) or i < variant.bc_warmup_steps
     policy_seconds = 0.0
@@ -875,7 +881,9 @@ def collect_robocasa_vector_batch(variant, agent, env, i, agent_dp, convert_acti
             else:
                 policy_output = agent_dp.infer_batch(policy_input, return_vlm_embedding=True)
                 embeddings = policy_output["vlm_embedding"].mean(axis=1)  # [worker, width]
-            base_chunks = policy_output["actions"][:, :query_freq, :variant.action_dim]
+            # Keep the full policy chunk [worker, step, env action dim] for execution.
+            policy_chunks = policy_output["actions"][:, :query_freq, :variant.env_action_dim]
+            base_chunks = policy_chunks[..., :variant.action_dim]
             actor_obs = [
                 _robocasa_chunk_observation(variant, observations[j], base_chunks[j], embeddings[j])
                 for j in range(count)
@@ -886,6 +894,11 @@ def collect_robocasa_vector_batch(variant, agent, env, i, agent_dp, convert_acti
                 actions = agent.eval_actions(concat_recursive(actor_obs))
                 actions = actions.reshape(count, query_freq, variant.action_dim)
                 action_chunks = np.clip(np.nan_to_num(actions, nan=0.0, posinf=0.0, neginf=0.0), -1.0, 1.0)
+            if preserve_base_tail:
+                base_tail = np.clip(policy_chunks[..., variant.action_dim:], -1.0, 1.0)
+                env_action_chunks = np.concatenate((action_chunks, base_tail), axis=-1)
+            else:
+                env_action_chunks = _zero_pad_actions(action_chunks, variant.env_action_dim)
             for j in active:
                 traj = trajectories[j]
                 traj["observations"].append(actor_obs[j])
@@ -893,10 +906,7 @@ def collect_robocasa_vector_batch(variant, agent, env, i, agent_dp, convert_acti
                 traj["base_actions"].append(base_chunks[j])
 
         # Tianshou does not auto-reset. Store each terminal observation before dropping its ID.
-        actions = [
-            convert_action(_zero_pad_actions(action_chunks[j, step % query_freq], variant.env_action_dim))
-            for j in active
-        ]
+        actions = [convert_action(env_action_chunks[j, step % query_freq]) for j in active]
         # Retain the image consumed by the next policy query or the horizon boundary.
         capture_after_step = (step + 1) % query_freq == 0 or step + 1 == variant.max_timesteps
         next_obs, rewards, terminated, truncated, infos = env.step(
@@ -921,21 +931,24 @@ def collect_robocasa_vector_batch(variant, agent, env, i, agent_dp, convert_acti
         if not active:
             break
 
-    # Match the single-worker replay schema, including the final VLM context.
+    # Query each terminal frame for its matching action chunk and embedding.
     final_inputs = [obs_to_pi_zero_input(obs, variant) for obs in observations]
     if use_action_expert_embedding:
         terminal_started = time.monotonic()
-        final_embeddings = agent_dp.infer_batch(
+        final_output = agent_dp.infer_batch(
             final_inputs, return_action_expert_embedding=True, action_expert_horizon=query_freq
-        )["action_expert_embedding"]
+        )
+        final_embeddings = final_output["action_expert_embedding"]
         print(f"[RoboCasa action expert] embedding_dim={final_embeddings.shape[1]} "
               f"policy_queries={step // query_freq + 1} policy_seconds={policy_seconds:.3f} "
               f"terminal_policy_seconds={time.monotonic() - terminal_started:.3f}")
     else:
-        final_embeddings = agent_dp.get_prefix_rep_batch(final_inputs).mean(axis=1)
+        final_output = agent_dp.infer_batch(final_inputs, return_vlm_embedding=True)
+        final_embeddings = final_output["vlm_embedding"].mean(axis=1)
+    final_base_chunks = final_output["actions"][:, :query_freq, :variant.action_dim]
     for j, traj in enumerate(trajectories):
         traj["observations"].append(_robocasa_chunk_observation(
-            variant, observations[j], traj["base_actions"][-1], final_embeddings[j]
+            variant, observations[j], final_base_chunks[j], final_embeddings[j]
         ))
         traj["rewards"], traj["masks"] = _sparse_chunk_rewards(len(traj["actions"]), traj["is_success"])
     steps = sum(traj["env_steps"] for traj in trajectories)
@@ -1233,16 +1246,27 @@ def collect_traj_residual(variant, agent, env, i, agent_dp=None, agent_vlm=None)
     curr_image = obs_to_img(obs, variant)
     qpos = obs_to_qpos(obs, variant)
     
-    # For last obs, we need a base_action - use the last one (will be masked)
-    last_base_action = base_action_list[-1] if base_action_list else np.zeros((chunk_len, variant.action_dim))
-    if use_vlm_embedding:
+    # Keep the RoboCasa terminal action context aligned with its observation.
+    if variant.env == 'robocasa':
         obs_pi_zero = obs_to_pi_zero_input(obs, variant)
+        final_output = agent_dp.infer(
+            obs_pi_zero,
+            return_vlm_embedding=use_vlm_embedding and agent_vlm is None and not use_action_expert_embedding,
+            return_action_expert_embedding=use_action_expert_embedding,
+            action_expert_horizon=query_frequency,
+        )
+        last_base_action = final_output["actions"][:chunk_len, :variant.action_dim]
+    else:
+        last_base_action = base_action_list[-1]
+    if use_vlm_embedding:
         if use_action_expert_embedding:
-            vlm_hidden_state = agent_dp.infer(
-                obs_pi_zero, return_action_expert_embedding=True, action_expert_horizon=query_frequency
-            )["action_expert_embedding"]
+            vlm_hidden_state = final_output["action_expert_embedding"]
         else:
-            vlm_hidden_state, _ = (agent_vlm or agent_dp).get_prefix_rep(obs_pi_zero)
+            if variant.env == 'robocasa' and agent_vlm is None:
+                vlm_hidden_state, _ = final_output["vlm_embedding"]
+            else:
+                obs_pi_zero = obs_to_pi_zero_input(obs, variant)
+                vlm_hidden_state, _ = (agent_vlm or agent_dp).get_prefix_rep(obs_pi_zero)
             if vlm_hidden_state.ndim == 3 and vlm_hidden_state.shape[0] == 1:
                 vlm_hidden_state = vlm_hidden_state[0]
             vlm_hidden_state = np.mean(vlm_hidden_state, axis=0)  # [width]
@@ -1353,6 +1377,9 @@ def _perform_control_eval_residual(
     eval_base_only = variant.get('eval_base_only', False)
     query_frequency = variant.query_freq
     env_action_dim = variant.get('env_action_dim', variant.action_dim)
+    preserve_base_tail = (
+        variant.get("robocasa_native_target", False) and variant.action_dim < env_action_dim
+    )
     print(f'[Eval] query frequency: {query_frequency}')
     max_timesteps = variant.max_timesteps
     env_max_reward = variant.env_max_reward
@@ -1372,7 +1399,10 @@ def _perform_control_eval_residual(
         raise ValueError('Action expert features require fresh Pi-0.5 actions at each decision')
     actor_pop_base_actions = variant.get('actor_pop_base_actions', False)
     critic_pop_base_actions = variant.get('critic_pop_base_actions', True)
-    skip_infer = not eval_base_only and actor_pop_base_actions and critic_pop_base_actions
+    skip_infer = (
+        not eval_base_only and not preserve_base_tail
+        and actor_pop_base_actions and critic_pop_base_actions
+    )
 
     native_training = variant.get("robocasa_native_target", False) and not variant.get("eval_only", False)
     if native_training:
@@ -1619,6 +1649,13 @@ def _perform_control_eval_residual(
                         delta_actions = raw_actions
                         actions = np.clip(base_actions_slice + residual_alpha * delta_actions, -1.0, 1.0)
                 
+                # Compose the [step, env action dim] chunk from the same policy query.
+                if preserve_base_tail:
+                    base_tail = infer_result["actions"][slice_start:slice_end, variant.action_dim:env_action_dim]
+                    env_actions = np.concatenate((actions, np.clip(base_tail, -1.0, 1.0)), axis=-1)
+                else:
+                    env_actions = _zero_pad_actions(actions, env_action_dim)
+
                 # Track statistics
                 delta_norm = np.linalg.norm(delta_actions.flatten())
                 base_norm = np.linalg.norm(base_actions.flatten())
@@ -1630,8 +1667,7 @@ def _perform_control_eval_residual(
                 rollout_base_norms.append(base_norm)
                 rollout_clipping_rates.append(clipping_rate)
               
-            action_t = actions[t % query_frequency]
-            action_t_env = _zero_pad_actions(action_t, env_action_dim)
+            action_t_env = env_actions[t % query_frequency]
 
             if 'libero' in variant.env:
                 obs, reward, done, _ = env.step(action_t_env)

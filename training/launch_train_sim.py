@@ -291,8 +291,8 @@ def parse_args(argv: list[str] | None = None):
             parser.error("--robocasa_native_target requires RoboCasa with --robocasa_split target")
         if variant.robocasa_eval_reset_config:
             parser.error("--robocasa_native_target uses native resets without --robocasa_eval_reset_config")
-        if variant.action_dim > 0 and variant.action_dim != 12:
-            parser.error("--robocasa_native_target requires all 12 action dimensions")
+        if variant.action_dim > 0 and variant.action_dim not in (7, 12):
+            parser.error("--robocasa_native_target supports action dimensions 7 and 12")
         if not variant.eval_only and variant.robocasa_num_envs < 2:
             parser.error("--robocasa_native_target training requires at least two online RoboCasa workers")
         variant.robocasa_eval_official_policy = True
