@@ -862,6 +862,8 @@ def collect_robocasa_vector_batch(variant, agent, env, i, agent_dp, convert_acti
     )
     use_action_expert_embedding = variant.get("vlm_embedding_dim", 2048) == 1024
     force_zero = (i == 0 and variant.use_zero_residual_initially) or i < variant.bc_warmup_steps
+    predict_a_exec = variant.predict_a_exec
+    residual_alpha = 0.0 if predict_a_exec else float(agent._residual_alpha)
     policy_seconds = 0.0
     started = time.monotonic()
 
@@ -888,12 +890,21 @@ def collect_robocasa_vector_batch(variant, agent, env, i, agent_dp, convert_acti
                 _robocasa_chunk_observation(variant, observations[j], base_chunks[j], embeddings[j])
                 for j in range(count)
             ]
+            # Keep replay in the actor's output space [worker, step, learned action dim].
             if force_zero:
-                action_chunks = np.clip(base_chunks, -1.0, 1.0)
+                actor_chunks = base_chunks if predict_a_exec else np.zeros_like(base_chunks)
             else:
-                actions = agent.eval_actions(concat_recursive(actor_obs))
-                actions = actions.reshape(count, query_freq, variant.action_dim)
-                action_chunks = np.clip(np.nan_to_num(actions, nan=0.0, posinf=0.0, neginf=0.0), -1.0, 1.0)
+                actor_chunks = agent.eval_actions(concat_recursive(actor_obs))
+                actor_chunks = actor_chunks.reshape(count, query_freq, variant.action_dim)
+                actor_chunks = np.nan_to_num(actor_chunks, nan=0.0, posinf=0.0, neginf=0.0)
+            if predict_a_exec:
+                action_chunks = np.clip(actor_chunks, -1.0, 1.0)
+                replay_chunks = action_chunks
+            else:
+                replay_chunks = actor_chunks
+                action_chunks = np.clip(base_chunks + residual_alpha * replay_chunks, -1.0, 1.0)
+
+            # Compose the full environment action from the same policy query.
             if preserve_base_tail:
                 base_tail = np.clip(policy_chunks[..., variant.action_dim:], -1.0, 1.0)
                 env_action_chunks = np.concatenate((action_chunks, base_tail), axis=-1)
@@ -902,7 +913,7 @@ def collect_robocasa_vector_batch(variant, agent, env, i, agent_dp, convert_acti
             for j in active:
                 traj = trajectories[j]
                 traj["observations"].append(actor_obs[j])
-                traj["actions"].append(action_chunks[j])
+                traj["actions"].append(replay_chunks[j])
                 traj["base_actions"].append(base_chunks[j])
 
         # Tianshou does not auto-reset. Store each terminal observation before dropping its ID.

@@ -318,11 +318,13 @@ def parse_args(argv: list[str] | None = None):
             parser.error("--robocasa_num_envs requires at least two online RoboCasa workers")
         if not (
             (official_midas or 0 < variant.query_freq == variant.chunk_len)
-            and variant.requery_base_policy and variant.predict_a_exec and variant.use_vlm_embedding
+            and variant.requery_base_policy and variant.use_vlm_embedding
             and not variant.actor_pop_base_actions and not variant.vlm_base_config
             and variant.reward_type == "sparse"
         ):
-            parser.error("Vector RoboCasa requires the paper rollout: fresh action chunks, VLM features, predict_a_exec and sparse rewards")
+            parser.error("Vector RoboCasa requires fresh action chunks, VLM features and sparse rewards")
+        if not variant.predict_a_exec and not (variant.robocasa_native_target and variant.action_dim == 7):
+            parser.error("Vector RoboCasa residuals require --robocasa_native_target with --action_dim 7")
     if variant.robocasa_group_updates and not variant.robocasa_num_envs:
         parser.error("Grouped updates require vector RoboCasa training")
     if variant.robocasa_group_updates and (
