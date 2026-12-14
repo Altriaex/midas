@@ -846,11 +846,14 @@ def _sparse_chunk_rewards(query_steps, is_success):
     return rewards, masks
 
 
-def collect_robocasa_vector_batch(variant, agent, env, i, agent_dp, convert_action):
-    """Collect one complete episode per worker before changing the policy."""
+def collect_robocasa_vector_batch(
+    variant, agent, env, i, agent_dp, convert_action, reward_client=None,
+):
+    """Collect one episode per worker with an optional raw-score handle per trajectory."""
     count = len(env)
     active = list(range(count))
     observations, reset_info = env.reset()
+    reward_batch = next(reward_client.batches) if reward_client is not None else None
     print(f"[Vector RoboCasa] initial episodes={[info.get('episode_id') for info in reset_info]}")
     trajectories = [
         dict(observations=[], actions=[], base_actions=[], episode_return=0.0, env_steps=0, is_success=False)
@@ -872,6 +875,12 @@ def collect_robocasa_vector_batch(variant, agent, env, i, agent_dp, convert_acti
             # Keep a static policy batch to avoid recompiling as workers finish.
             # Completed slots supply their final observation and are never stepped again.
             policy_input = [obs_to_pi_zero_input(obs, variant) for obs in observations]
+            if step == 0 and reward_client is not None:
+                # Start one scoring history per worker from the same reset observation and task.
+                for j in active:
+                    trajectories[j]["reward_scores"] = reward_client.open_trajectory(
+                        reward_batch, j, policy_input[j]["prompt"], observations[j],
+                    )
             if use_action_expert_embedding:
                 query_started = time.monotonic()
                 policy_output = agent_dp.infer_batch(
@@ -936,8 +945,14 @@ def collect_robocasa_vector_batch(variant, agent, env, i, agent_dp, convert_acti
             traj["episode_return"] += float(reward)
             traj["env_steps"] += 1
             traj["is_success"] = bool(info.get("success", False))
-            if not (term or trunc or traj["is_success"]):
+            finished = term or trunc or traj["is_success"]
+            if not finished:
                 remaining.append(j)
+            # The returned step owns the only frame scored for this block.
+            if reward_client is not None and (capture_after_step or finished):
+                traj["reward_scores"].record(
+                    observation, traj["env_steps"], final=finished or step + 1 == variant.max_timesteps,
+                )
         active = remaining
         if not active:
             break
