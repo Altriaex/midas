@@ -129,13 +129,16 @@ docker run --rm --init --runtime runc --network host \
 Check `curl --fail "http://127.0.0.1:$PORT/health"` for readiness, the model ID,
 and the checkpoint before sending a real image prefix to `POST /v1/reward`.
 Use the same model ID in MiDAS. For the PPU launcher below, set `RUN_DIR` to a
-directory under `/data2/jev_learning/experiments/midas/`, and set `CPU_SET`,
-`MEMORY`, and `PPU_CARD` to the training container's allocated resources.
-Use the existing SwanLab online credentials in that container.
+directory under `/data2/jev_learning/experiments/midas/` and `PPU_CARD` to the
+physical training card. The `rl` mode runs `python -u -m training.launch_train_sim`
+with `--resize_image 100`, a 32-CPU quota without CPU pinning, 160 GiB of memory
+and `LP_NUM_THREADS=8`. The resize applies to replay pixels and evaluation video
+frames. Camera rendering, policy inputs and reward images retain their original
+resolutions. Use the existing SwanLab online credentials in that container.
+Export `MIDAS_SWANLAB_PROJECT` to override the default `midas-robocasa` project.
 
 ```bash
-bash deploy/ppu/run.sh ppu "$RUN_DIR" "$CPU_SET" "$MEMORY" "$PPU_CARD" -- \
-  env "MIDAS_SWANLAB_PROJECT=$MIDAS_SWANLAB_PROJECT" python -m training.launch_train_sim \
+bash deploy/ppu/run.sh rl "$RUN_DIR" "$PPU_CARD" -- \
   --env robocasa --robocasa_native_target --robocasa_split target \
   --robocasa_env_name OpenStandMixerHead --seed 0 --pi_05_ckpt_dir /models/75000 \
   --query_freq 5 --action_dim 7 --predict_a_exec 0 --residual_alpha 0.1 \
@@ -256,7 +259,8 @@ fails. Keep the published archive files for recovery.
 
 ### Launch and verify
 
-Pass a separate run directory, CPU set and memory limit to each invocation.
+Use a separate run directory for each invocation. The generic `cpu` and `ppu`
+modes take an explicit CPU set and memory limit and use `LP_NUM_THREADS=1`.
 The launcher forms the Docker container name `midas-<name>` using the last
 component of the run directory as `<name>`. Concurrent runs on the same Docker
 daemon need distinct final directory names. Include the task, method, seed,

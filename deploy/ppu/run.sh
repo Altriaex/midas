@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Require the experiment and its resource allocation on every invocation.
-if [[ $# -lt 6 ]]; then
-    printf 'Usage: %s cpu|ppu RUN_DIR CPU_SET MEMORY [PPU_CARD] -- COMMAND [ARG...]\n' "$0" >&2
+if [[ $# -lt 5 ]]; then
+    printf 'Usage: %s rl RUN_DIR PPU_CARD -- TRAIN_ARG...\n' "$0" >&2
+    printf '       %s cpu|ppu RUN_DIR CPU_SET MEMORY [PPU_CARD] -- COMMAND [ARG...]\n' "$0" >&2
     exit 2
 fi
 mode=$1
 run_dir=$(realpath -m -- "$2")
-cpu_set=$3
-memory=$4
-shift 4
+shift 2
+
+# RL workers share the host scheduler. Keep explicit CPU sets for generic commands.
+if [[ $mode == rl ]]; then
+    resource_args=(--cpus=32 --memory 160g --env LP_NUM_THREADS=8)
+else
+    resource_args=(--cpuset-cpus "$1" --memory "$2" --env LP_NUM_THREADS=1)
+    shift 2
+fi
 
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 data_root=/data2/jev_learning
@@ -25,7 +31,7 @@ case $mode in
     cpu)
         device_args=(--network none --env JAX_PLATFORMS=cpu --env PJRT_DEVICE=)
         ;;
-    ppu)
+    ppu|rl)
         if [[ ! $1 =~ ^[0-9]+$ ]]; then
             printf 'PPU mode requires a physical card number\n' >&2
             exit 2
@@ -51,12 +57,17 @@ if [[ $# -lt 2 || $1 != -- ]]; then
 fi
 shift
 
+if [[ $mode == rl ]]; then
+    set -- env "MIDAS_SWANLAB_PROJECT=${MIDAS_SWANLAB_PROJECT:-midas-robocasa}" \
+        python -u -m training.launch_train_sim --resize_image 100 "$@"
+fi
+
 # Keep the simulation writable and put caches and experiment output outside the checkout.
 mkdir -p -- "$run_dir"/{experiments,tmp,cache,jax}
 exec docker run --rm --init --runtime runc --name "midas-${run_dir##*/}" \
-    --user "$(id -u):$(id -g)" --cpuset-cpus "$cpu_set" --memory "$memory" \
+    --user "$(id -u):$(id -g)" "${resource_args[@]}" \
     "${device_args[@]}" --env NVIDIA_VISIBLE_DEVICES=void \
-    --env MUJOCO_GL=osmesa --env PYOPENGL_PLATFORM=osmesa --env LP_NUM_THREADS=1 \
+    --env MUJOCO_GL=osmesa --env PYOPENGL_PLATFORM=osmesa \
     --env MIDAS_ROBOCASA_CAMERA_MODE=on_query --env NUMBA_OPT=0 \
     --env OPENPI_DATA_HOME=/cache/openpi --env MIDAS_EXP_DIR=/run/midas/experiments \
     --env TMPDIR=/run/midas/tmp --env HOME=/run/midas/cache --env XDG_CACHE_HOME=/run/midas/cache \
