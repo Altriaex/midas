@@ -10,6 +10,12 @@ MIDAS is the only supported learning algorithm.
 """
 
 import os
+
+# Register the CPU backend before imports can initialize JAX on the PPU.
+ppu_runtime = os.environ.get("HGGC_DRIVER_CANDIDATE") == "UMD"
+if ppu_runtime and os.environ.get("JAX_PLATFORMS") == "cuda":
+    os.environ["JAX_PLATFORMS"] = "cuda,cpu"
+
 # Tell XLA to use Triton GEMM, this improves steps/sec by ~30% on some GPUs
 xla_flags = os.environ.get('XLA_FLAGS', '')
 xla_flags += ' --xla_gpu_triton_gemm_any=True'
@@ -37,12 +43,14 @@ from midas.utils.reproducibility import (
     seed_process,
 )
 import tempfile
+from contextlib import nullcontext
 from functools import partial
 from training.evaluation.robocasa_official_policy import (
     OFFICIAL_POLICY_CONFIG,
     OFFICIAL_POLICY_MODEL,
     create_official_policy,
 )
+from training.robometer_client import ROBOMETER_REWARD_FORMULA, RoboMeterClient
 from training.train_utils_sim import (
     collect_robocasa_vector_batch,
     trajwise_alternating_training_loop_residual,
@@ -160,6 +168,13 @@ def main_residual(variant):
     use_official_policy = variant.get('robocasa_eval_official_policy', False)
     native_target = variant.get('robocasa_native_target', False)
     collect_batch = None
+    sparse_reward = {"mode": "sparse", "formula": "r_env"}
+    reward_type = variant.get("reward_type", "sparse")
+    reward_config = sparse_reward if reward_type == "sparse" else {"mode": reward_type}
+    if reward_type == "robometer":
+        reward_config.update(model_id=variant.robometer_model_id, formula=ROBOMETER_REWARD_FORMULA)
+    if native_target:
+        variant.reward_config = reward_config
 
     # Match official five-step replanning without changing the model prediction horizon.
     if native_target or (use_official_policy and not eval_base_only):
@@ -167,6 +182,9 @@ def main_residual(variant):
         variant.query_freq = variant.chunk_len
         print(f"Official RoboCasa prediction horizon: {OFFICIAL_POLICY_MODEL.action_horizon}; "
               f"execution horizon: {variant.query_freq}")
+
+    # The PPU's CUDA-compatible solver cannot initialize the orthogonal kernels.
+    ppu_learner = native_target and ppu_runtime and jax.config.jax_platforms == "cuda,cpu"
 
     devices = jax.local_devices()
     num_devices = len(devices)
@@ -213,6 +231,14 @@ def main_residual(variant):
 
     resume_info = resolve_resume(resume_dir) if resume_dir else None
     if resume_info is not None:
+        train_state = resume_info["train_state"]
+        if native_target or "reward_config" in train_state:
+            saved_reward = train_state.get("reward_config", sparse_reward)
+            if saved_reward != reward_config:
+                raise ValueError(
+                    f"Replay reward configuration differs: saved {saved_reward}, requested {reward_config}. "
+                    "Use a new experiment directory for a different reward."
+                )
         if (
             variant.get('robocasa_max_online_chunks') is not None
             and resume_info['train_state'].get('total_online_chunks') is None
@@ -663,7 +689,12 @@ def main_residual(variant):
     midas_kwargs['midas_a_star_delta_clip_norm'] = variant.get(
         'midas_a_star_delta_clip_norm', None
     )
-    agent = MidasLearner(variant.seed, sample_obs, sample_action, **midas_kwargs)
+    init_device = jax.default_device(jax.devices("cpu")[0]) if ppu_learner else nullcontext()
+    with init_device:
+        agent = MidasLearner(variant.seed, sample_obs, sample_action, **midas_kwargs)
+    if ppu_learner:
+        agent.replicate_training_state(devices[0])
+        print(f"Initialized learner on CPU and placed its training state on {devices[0]}", flush=True)
     print(f"Initialized Residual MIDAS with alpha={variant.residual_alpha}, "
           f"N={midas_kwargs['midas_num_samples']}, K={midas_kwargs['midas_num_elites']}, "
           f"grad_steps={midas_kwargs['midas_num_grad_steps']}, step_size={midas_kwargs['midas_step_size']}, "
@@ -901,8 +932,17 @@ def main_residual(variant):
         agent.replicate_training_state(sharding.replicate())
         print(f"Placed MIDAS learner state on {num_devices} JAX devices: {devices}")
 
-    # Start training
+    # Start scoring only after both evaluation-only entry points have returned.
+    reward_client = None
     try:
+        if reward_type == "robometer":
+            reward_client = RoboMeterClient(
+                variant.robometer_url, variant.robometer_model_id,
+                variant.robometer_timeout_s,
+                variant.robometer_request_workers or variant.robocasa_num_envs,
+                record_dir=variant.robometer_record_dir,
+            )
+            collect_batch = partial(collect_batch, reward_client=reward_client)
         trajwise_alternating_training_loop_residual(
             variant, agent, env, eval_env, online_replay_buffer, replay_buffer,
             wandb_logger, shard_fn=shard_fn, agent_dp=agent_dp,
@@ -915,6 +955,8 @@ def main_residual(variant):
             collect_batch=collect_batch,
         )
     finally:
+        if reward_client is not None:
+            reward_client.close()
         # Drain any in-flight async checkpoint writes before the process exits.
         # _save_resume_snapshot waits internally before its JSON marker, so any
         # save that ran to completion is already durable; this is the belt-and-

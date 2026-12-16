@@ -45,6 +45,7 @@ from midas.utils.snapshots import (
     write_json_manifest,
 )
 from flax.core import frozen_dict
+from training.robometer_client import RoboMeterClient
 
 
 def _zero_pad_actions(actions, env_action_dim):
@@ -120,6 +121,8 @@ def _save_resume_snapshot(variant, agent, online_replay_buffer, success_replay_b
         },
     }
 
+    if variant.get("reward_config") is not None:
+        train_state["reward_config"] = variant.reward_config
     if total_online_chunks is not None:
         train_state['total_online_chunks'] = int(total_online_chunks)
     if checkpoint_index is not None:
@@ -382,6 +385,14 @@ def _grouped_rollout_metrics(variant, agent, start_step, num_steps, sample_mixed
                         batches, batch,
                     )
 
+        if step == start_step and variant.get("reward_type") == "robometer":
+            # Log the existing draw and its staged [batch] slice without advancing the replay RNG.
+            print("[MIDAS RoboMeter critic batch] " + json.dumps({
+                "learner_step": step,
+                "sampled_rewards": first["rewards"].tolist(),
+                "staged_rewards": critic_batches["rewards"][0, 0].tolist(),
+            }), flush=True)
+
         # Release staged inputs before preparing the next segment.
         del first, batch, batches
         metrics = agent.update_rollout((critic_batches, actor_batches), in_bc_warmup=in_bc_warmup)
@@ -431,6 +442,7 @@ def trajwise_alternating_training_loop_residual(
     total_online_chunks = start_online_chunks
     online_chunk_limit = variant.get('robocasa_max_online_chunks', None)
     native_target = variant.get('robocasa_native_target', False)
+    use_robometer = variant.get("reward_type") == "robometer"
 
     i = start_step
 
@@ -543,11 +555,112 @@ def trajwise_alternating_training_loop_residual(
                 trajectories = [collect_traj_residual(variant, agent, env, i, agent_dp, agent_vlm=agent_vlm)]
             else:
                 trajectories = collect_batch(variant, agent, env, i, agent_dp)
-            rollout_seconds = time.monotonic() - cycle_started
+            collection_finished = time.monotonic()
+            rollout_seconds = collection_finished - cycle_started
+
+            # Resolve every trajectory before changing rewards or inserting a single transition.
+            if use_robometer:
+                waiting_started = time.monotonic()
+                histories = [traj.pop("reward_scores") for traj in trajectories]
+                pending_at_collection_end = sum(
+                    not future.done() for history in histories for future in history.scores
+                )
+                try:
+                    scored_trajectories = [history.results() for history in histories]
+                    for history, scores, traj in zip(histories, scored_trajectories, trajectories, strict=True):
+                        if len(scores) != len(traj["actions"]):
+                            raise ValueError(
+                                f"{history.trajectory_id}: {len(scores)} scores for {len(traj['actions'])} blocks"
+                            )
+                except (RuntimeError, ValueError) as exc:
+                    requests = [future for history in histories for future in history.scores]
+                    settled = [future for future in requests if future.done() and not future.cancelled()]
+                    errors = [str(future.exception()) for future in settled if future.exception() is not None]
+                    print("[MIDAS RoboMeter rejected batch] " + json.dumps({
+                        "requests": len(requests),
+                        "valid_responses": len(settled) - len(errors),
+                        "failed_responses": len(errors),
+                        "pending_responses": len(requests) - len(settled),
+                        "errors": errors or [str(exc)],
+                        "online_replay_size": len(online_replay_buffer),
+                        "total_online_chunks": total_online_chunks,
+                        "learner_step": i,
+                    }), flush=True)
+                    raise
+                reward_finished = time.monotonic()
+                wait_seconds = reward_finished - waiting_started
+
+                # Combine [block] progress with the original [block] sparse reward.
+                for scores, traj in zip(scored_trajectories, trajectories, strict=True):
+                    progress = np.asarray([score["progress"] for score in scores])
+                    base_rewards = traj["rewards"]
+                    traj["rewards"] = base_rewards + progress
+                    for block, score in enumerate(scores):
+                        score["base_reward"] = float(base_rewards[block])
+                        score["reward"] = float(traj["rewards"][block])
+                        score["mask"] = float(traj["masks"][block])
+                client = histories[0].client
+                if client.record_dir is not None:
+                    record_path = Path(client.record_dir) / f"{client.run_id}-batch{vector_batches}.json"
+                    write_json_manifest({
+                        "task_name": variant.robocasa_env_name_resolved,
+                        "seed": variant.seed,
+                        "batch": vector_batches,
+                        "batch_started_at": cycle_started,
+                        "collection_finished_at": collection_finished,
+                        "trajectories": [
+                            {
+                                "trajectory_id": history.trajectory_id,
+                                "worker": worker,
+                                "task": history.task,
+                                "images": history.recorded_images,
+                                "termination": history.termination,
+                                "blocks": scores,
+                            }
+                            for worker, (history, scores) in enumerate(
+                                zip(histories, scored_trajectories, strict=True)
+                            )
+                        ],
+                    }, record_path)
+                del histories, history
+
             insertion_started = time.monotonic()
-            for traj in trajectories:
+            for worker, traj in enumerate(trajectories):
+                if use_robometer:
+                    online_start = len(online_replay_buffer)
+                    success_start = len(success_replay_buffer) if success_replay_buffer is not None else None
                 add_online_data_to_buffer_residual(variant, traj, online_replay_buffer, success_replay_buffer)
-            insertion_seconds = time.monotonic() - insertion_started
+                if use_robometer:
+                    online_end = len(online_replay_buffer)
+                    online_slice = slice(online_start, online_end)
+                    success_range = None
+                    if success_start is not None and len(success_replay_buffer) > success_start:
+                        success_end = len(success_replay_buffer)
+                        success_range = [success_start, success_end]
+                        success_rewards = success_replay_buffer.data["rewards"][success_start:success_end].tolist()
+                    else:
+                        success_rewards = [None] * (online_end - online_start)
+                    for score, reward, mc_return, success_reward in zip(
+                        scored_trajectories[worker],
+                        online_replay_buffer.data["rewards"][online_slice],
+                        online_replay_buffer.data["mc_returns"][online_slice],
+                        success_rewards,
+                        strict=True,
+                    ):
+                        score["replay_reward"] = float(reward)
+                        score["mc_return"] = float(mc_return)
+                        score["success_replay_reward"] = success_reward
+                    print("[MIDAS RoboMeter trajectory] " + json.dumps({
+                        "worker": worker,
+                        "success": traj["is_success"],
+                        "env_return": traj["episode_return"],
+                        "training_return": float(traj["rewards"].sum()),
+                        "replay_range": [online_start, online_end],
+                        "success_replay_range": success_range,
+                        "blocks": scored_trajectories[worker],
+                    }), flush=True)
+            replay_inserted = time.monotonic()
+            insertion_seconds = replay_inserted - insertion_started
             batch_env_steps = sum(traj['env_steps'] for traj in trajectories)
             batch_transitions = sum(len(traj["rewards"]) for traj in trajectories)
             if collect_batch is not None and total_online_chunks is not None:
@@ -739,8 +852,13 @@ def trajwise_alternating_training_loop_residual(
                     )
                     last_checkpoint_index = checkpoint_index
                     snapshot_seconds = time.monotonic() - snapshot_started
+                cycle_finished = time.monotonic()
                 record = {
                     "batch": vector_batches,
+                    "cycle_started_at": cycle_started,
+                    "collection_finished_at": collection_finished,
+                    "replay_inserted_at": replay_inserted,
+                    "cycle_finished_at": cycle_finished,
                     "first_collection": vector_batches == 0,
                     "first_update": i > before_updates and not vector_update_seen,
                     "trajectories": len(trajectories),
@@ -756,8 +874,49 @@ def trajwise_alternating_training_loop_residual(
                     "update_seconds": update_seconds,
                     "evaluation_seconds": eval_seconds,
                     "snapshot_seconds": snapshot_seconds,
-                    "cycle_seconds": time.monotonic() - cycle_started,
+                    "cycle_seconds": cycle_finished - cycle_started,
                 }
+                if use_robometer:
+                    scores = [score for trajectory in scored_trajectories for score in trajectory]
+                    progress = [score["progress"] for score in scores]
+                    latency = [score["http_seconds"] for score in scores]
+                    score_stages = (
+                        ("png", "encode_started_at", "png_finished_at"),
+                        ("base64", "png_finished_at", "base64_finished_at"),
+                        ("queue", "submitted_at", "worker_started_at"),
+                        ("serialize", "worker_started_at", "serialized_at"),
+                        ("result", "submitted_at", "score_ready_at"),
+                    )
+                    for stage, start_field, end_field in score_stages:
+                        samples = [score[end_field] - score[start_field] for score in scores]
+                        for percentile, duration in zip((50, 95, 99), np.percentile(samples, [50, 95, 99])):
+                            record[f"reward_{stage}_p{percentile}_seconds"] = float(duration)
+                    record.update({
+                        "reward_requests": len(scores),
+                        "reward_valid_responses": len(scores),
+                        "reward_failed_responses": 0,
+                        "reward_request_bytes": sum(score["request_bytes"] for score in scores),
+                        "reward_http_p50_seconds": float(np.percentile(latency, 50)),
+                        "reward_http_p95_seconds": float(np.percentile(latency, 95)),
+                        "reward_http_p99_seconds": float(np.percentile(latency, 99)),
+                        "reward_wait_seconds": wait_seconds,
+                        "reward_finished_at": reward_finished,
+                        "reward_pending_at_collection_end": pending_at_collection_end,
+                        "reward_progress_mean": float(np.mean(progress)),
+                        "reward_progress_min": min(progress),
+                        "reward_progress_max": max(progress),
+                        "reward_base_mean": float(np.mean([score["base_reward"] for score in scores])),
+                        "reward_combined_mean": float(np.mean([score["reward"] for score in scores])),
+                        "reward_training_return_mean": float(np.mean([traj["rewards"].sum() for traj in trajectories])),
+                        "reward_env_return_mean": float(np.mean([traj["episode_return"] for traj in trajectories])),
+                        "block_throughput": batch_transitions / record["cycle_seconds"],
+                        "reward_request_throughput": len(scores) / record["cycle_seconds"],
+                    })
+                    wandb_logger.log({
+                        f"robometer/{key.removeprefix('reward_')}": value
+                        for key, value in record.items()
+                        if key.startswith("reward_") or key == "block_throughput"
+                    }, step=i)
                 print("[MIDAS vector cycle] " + json.dumps(record), flush=True)
                 vector_batches += 1
                 vector_update_seen |= i > before_updates
@@ -852,9 +1011,13 @@ def collect_robocasa_vector_batch(
     """Collect one episode per worker with an optional raw-score handle per trajectory."""
     count = len(env)
     active = list(range(count))
+    reset_started = time.monotonic()
     observations, reset_info = env.reset()
+    reset_seconds = time.monotonic() - reset_started
     reward_batch = next(reward_client.batches) if reward_client is not None else None
-    print(f"[Vector RoboCasa] initial episodes={[info.get('episode_id') for info in reset_info]}")
+    use_robometer = isinstance(reward_client, RoboMeterClient)
+    print(f"[Vector RoboCasa] initial episodes={[info.get('episode_id') for info in reset_info]} "
+          f"reset_seconds={reset_seconds:.6f}")
     trajectories = [
         dict(observations=[], actions=[], base_actions=[], episode_return=0.0, env_steps=0, is_success=False)
         for _ in range(count)
@@ -927,13 +1090,13 @@ def collect_robocasa_vector_batch(
 
         # Tianshou does not auto-reset. Store each terminal observation before dropping its ID.
         actions = [convert_action(env_action_chunks[j, step % query_freq]) for j in active]
-        # Retain the image consumed by the next policy query or the horizon boundary.
-        capture_after_step = (step + 1) % query_freq == 0 or step + 1 == variant.max_timesteps
+        chunk_end = (step + 1) % query_freq == 0 or step + 1 == variant.max_timesteps
         next_obs, rewards, terminated, truncated, infos = env.step(
             actions,
             id=active,
-            render_cameras=capture_after_step,
+            render_cameras=chunk_end,
         )
+        frame_received = time.monotonic() if reward_client is not None else None
         remaining = []
         for j, observation, reward, term, trunc, info in zip(
             active, next_obs, rewards, terminated, truncated, infos, strict=True
@@ -948,11 +1111,27 @@ def collect_robocasa_vector_batch(
             finished = term or trunc or traj["is_success"]
             if not finished:
                 remaining.append(j)
-            # The returned step owns the only frame scored for this block.
-            if reward_client is not None and (capture_after_step or finished):
-                traj["reward_scores"].record(
-                    observation, traj["env_steps"], final=finished or step + 1 == variant.max_timesteps,
-                )
+            if reward_client is None or not (chunk_end or finished):
+                continue
+            final = finished or step + 1 == variant.max_timesteps
+            history = traj["reward_scores"]
+            if not use_robometer:
+                history.record(observation, traj["env_steps"], final=final)
+                continue
+            termination = None
+            if final and reward_client.record_dir is not None:
+                if traj["is_success"]:
+                    termination = "success"
+                elif term:
+                    termination = "terminated"
+                elif trunc:
+                    termination = "truncated"
+                else:
+                    termination = "horizon"
+            history.record(
+                observation, traj["env_steps"], final=final,
+                frame_received=frame_received, termination=termination,
+            )
         active = remaining
         if not active:
             break

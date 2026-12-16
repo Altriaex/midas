@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import multiprocessing
+from math import isfinite
+from urllib.parse import urlsplit
 
 from midas.utils.launch_util import parse_training_args
 
@@ -111,7 +113,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser.add_argument("--pi_05_config", default="")
     parser.add_argument("--pi_05_ckpt_dir", default="")
-    parser.add_argument("--reward_type", default="sparse", choices=["sparse", "dense"])
+    parser.add_argument("--reward_type", default="sparse", choices=["sparse", "dense", "robometer"])
+    parser.add_argument("--robometer_url", help="Base HTTP URL for RoboMeter")
+    parser.add_argument("--robometer_model_id", help="Expected model identifier returned by RoboMeter")
+    parser.add_argument("--robometer_timeout_s", type=float, default=300.0,
+                        help="RoboMeter HTTP timeout in seconds (default: %(default)s)")
+    parser.add_argument("--robometer_request_workers", type=int, help="RoboMeter request threads, defaulting to the number of environments")
+    parser.add_argument("--robometer_record_dir", help="Write original RoboMeter inputs and timing to this directory")
     parser.add_argument("--residual_alpha", default=0.1, type=float)
     parser.add_argument("--chunk_len", default=5, type=int)
     parser.add_argument("--use_zero_residual_initially", default=1, type=int)
@@ -313,6 +321,33 @@ def parse_args(argv: list[str] | None = None):
         parser.error("--pi_05_ckpt_dir is required for LIBERO and RoboCasa")
     if variant.env == "robocasa" and not variant.robocasa_env_name:
         parser.error("--robocasa_env_name is required for RoboCasa")
+    if variant.reward_type == "robometer":
+        if (
+            not variant.robocasa_native_target or variant.eval_only or variant.predict_a_exec
+            or variant.action_dim != 7
+        ):
+            parser.error("--reward_type robometer requires native RoboCasa seven-dimensional residual training")
+        if not variant.robometer_url or not variant.robometer_model_id:
+            parser.error("RoboMeter requires --robometer_url and --robometer_model_id")
+        try:
+            url = urlsplit(variant.robometer_url)
+            valid_url = (
+                url.scheme == "http" and url.hostname and url.username is None
+                and url.path in ("", "/") and not url.query and not url.fragment
+                and (url.port is None or url.port > 0)
+            )
+        except ValueError:
+            valid_url = False
+        if not valid_url:
+            parser.error("--robometer_url must be a base HTTP URL, such as http://127.0.0.1:8001")
+        if not variant.robometer_model_id.strip():
+            parser.error("--robometer_model_id must be non-empty")
+        if not isfinite(variant.robometer_timeout_s) or variant.robometer_timeout_s <= 0:
+            parser.error("--robometer_timeout_s must be finite and positive")
+        if variant.robometer_request_workers is not None and variant.robometer_request_workers < 1:
+            parser.error("--robometer_request_workers must be positive")
+    elif variant.robometer_request_workers is not None or variant.robometer_record_dir is not None:
+        parser.error("RoboMeter request options require --reward_type robometer")
     if variant.robocasa_num_envs:
         if variant.env != "robocasa" or variant.eval_only or variant.robocasa_num_envs < 2:
             parser.error("--robocasa_num_envs requires at least two online RoboCasa workers")
@@ -320,9 +355,9 @@ def parse_args(argv: list[str] | None = None):
             (official_midas or 0 < variant.query_freq == variant.chunk_len)
             and variant.requery_base_policy and variant.use_vlm_embedding
             and not variant.actor_pop_base_actions and not variant.vlm_base_config
-            and variant.reward_type == "sparse"
+            and variant.reward_type in {"sparse", "robometer"}
         ):
-            parser.error("Vector RoboCasa requires fresh action chunks, VLM features and sparse rewards")
+            parser.error("Vector RoboCasa requires fresh action chunks, VLM features and sparse or RoboMeter rewards")
         if not variant.predict_a_exec and not (variant.robocasa_native_target and variant.action_dim == 7):
             parser.error("Vector RoboCasa residuals require --robocasa_native_target with --action_dim 7")
     if variant.robocasa_group_updates and not variant.robocasa_num_envs:

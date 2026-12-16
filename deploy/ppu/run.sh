@@ -35,6 +35,8 @@ case $mode in
             --device /dev/alixpu --device /dev/alixpu_ctl --device /dev/alixpu_sep
             --device "/dev/alixpu_ppu$1"
             --env UMD_PLATFORM_TYPE=1 --env HGGC_DRIVER_CANDIDATE=UMD --env JAX_PLATFORMS=cuda
+            # Start the evaluation encoder without a Python pre-exec callback.
+            --env IMAGEIO_FFMPEG_NO_PREVENT_SIGINT=1
         )
         shift
         ;;

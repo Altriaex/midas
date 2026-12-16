@@ -69,10 +69,106 @@ python -m training.launch_train_sim "${common[@]}" \
 For a frozen-policy baseline, use `--eval_base_only 1` with the same
 `common` arguments and a separate output directory.
 
-## Optional reward client
+## RoboMeter rewards on PPU
 
-The training and evaluation commands above use environment rewards. Python
-callers can supply a `training.reward_client.RewardClient(address, timeout)`
+The native target trainer defaults to `--reward_type sparse`. It can run
+without a reward service. Native seven-dimensional residual runs can select
+`--reward_type robometer` to add one RoboMeter progress value to each chunk's
+environment reward. The sampler sends the initial left camera image and every
+actual chunk-end image to date. When a chunk ends early, its request includes
+the final image from that step. The whole collection batch must have valid
+scores before any of its transitions enter replay.
+
+Start the existing RoboRubric service on a separate PPU on the same host.
+The RoboMeter-4B deployment uses the Alibaba Cloud vLLM SAIL image below.
+Set `ROBORUBRIC_ROOT` to the deployed RoboRubric checkout, `REWARD_DIR` to
+the writable runtime directory, `REWARD_WHEELS` to the directory with
+`qwen_vl_utils-0.0.14` and the locked Linux x86-64 `av-19.0.2` wheel,
+and `REWARD_CARD`, `REWARD_CPUS`, and `REWARD_MEMORY` to the reward service
+allocation. The wheels install into the runtime directory.
+
+```bash
+reward_image=egslingjun-registry.cn-wulanchabu.cr.aliyuncs.com/egslingjun-tmp/vllm@sha256:cd8a4432dc1b6f9eeb6457d5de61c76281c3619568c4f9c9cee0b26da999a335
+mkdir -p "$REWARD_DIR/tmp"
+docker run --rm --network none --runtime runc --cpus 2 --memory 8g \
+  --env TMPDIR=/run/reward/tmp \
+  --mount "type=bind,src=$REWARD_DIR,dst=/run/reward" \
+  --mount "type=bind,src=$REWARD_WHEELS,dst=/wheels,readonly" \
+  --entrypoint bash "$reward_image" -lc '
+    python -m pip install --no-deps --no-cache-dir --target /run/reward/python \
+      /wheels/qwen_vl_utils-0.0.14-*.whl /wheels/av-19.0.2-cp312-abi3-manylinux_2_28_x86_64.whl
+  '
+```
+
+Use a free host port and a model ID that identifies the local checkpoint
+revision. The example memory utilization was validated on a dedicated 96 GiB
+Zhenwu 810E. Mount the checkpoint and the source read-only and keep the
+service bound to host loopback.
+
+```bash
+MODEL_ID=Robometer-4B-beef63bc
+docker run --rm --init --runtime runc --network host \
+  --cpuset-cpus "$REWARD_CPUS" --memory "$REWARD_MEMORY" --shm-size 8g \
+  --device /dev/alixpu --device /dev/alixpu_ctl --device /dev/alixpu_sep \
+  --device "/dev/alixpu_ppu$REWARD_CARD" \
+  --env UMD_PLATFORM_TYPE=1 --env HGGC_DRIVER_CANDIDATE=UMD \
+  --env VLLM_PLUGINS=ppu --env HF_HUB_OFFLINE=1 --env TRANSFORMERS_OFFLINE=1 \
+  --env VLLM_NO_USAGE_STATS=1 --env TMPDIR=/run/reward/tmp \
+  --mount "type=bind,src=$REWARD_DIR,dst=/run/reward" \
+  --mount "type=bind,src=$ROBORUBRIC_ROOT,dst=/workspace/roborubric,readonly" \
+  --mount type=bind,src=/data2/jev_learning/models/Robometer-4B,dst=/models/Robometer-4B,readonly \
+  --workdir /workspace/roborubric --entrypoint bash "$reward_image" -lc '
+    export PYTHONPATH="/run/reward/python${PYTHONPATH:+:$PYTHONPATH}"
+    exec python -m deployment.robometer_vllm \
+      --host 127.0.0.1 --port "$1" \
+      --model /models/Robometer-4B --model-id "$2" \
+      --dtype bfloat16 --enforce-eager --gpu-memory-utilization 0.85
+  ' bash "$PORT" "$MODEL_ID"
+```
+
+Check `curl --fail "http://127.0.0.1:$PORT/health"` for readiness, the model ID,
+and the checkpoint before sending a real image prefix to `POST /v1/reward`.
+Use the same model ID in MiDAS. For the PPU launcher below, set `RUN_DIR` to a
+directory under `/data2/jev_learning/experiments/midas/`, and set `CPU_SET`,
+`MEMORY`, and `PPU_CARD` to the training container's allocated resources.
+Use the existing SwanLab online credentials in that container.
+
+```bash
+bash deploy/ppu/run.sh ppu "$RUN_DIR" "$CPU_SET" "$MEMORY" "$PPU_CARD" -- \
+  env "MIDAS_SWANLAB_PROJECT=$MIDAS_SWANLAB_PROJECT" python -m training.launch_train_sim \
+  --env robocasa --robocasa_native_target --robocasa_split target \
+  --robocasa_env_name OpenStandMixerHead --seed 0 --pi_05_ckpt_dir /models/75000 \
+  --query_freq 5 --action_dim 7 --predict_a_exec 0 --residual_alpha 0.1 \
+  --use_vlm_embedding 1 --vlm_embedding_dim 1024 \
+  --robocasa_num_envs 8 --robocasa_group_updates --robocasa_skip_demo_preload \
+  --reward_type robometer --robometer_url "http://127.0.0.1:$PORT" \
+  --robometer_model_id "$MODEL_ID" --robometer_timeout_s 300 \
+  --exp_name mixer-robometer
+```
+
+Use `--robometer_request_workers N` to set the HTTP worker count independently
+of simulator workers. By default MiDAS uses one request worker per environment.
+The HTTP timeout defaults to 300 seconds and can be set with
+`--robometer_timeout_s`.
+MiDAS requests one score per executed action chunk. The complete prefix
+contains the reset frame and every chunk endpoint so far, including the
+actual final frame of any chunk cut short. The RoboMeter service samples long
+prefixes and reports progress in the original frame coordinates.
+`--robometer_record_dir` saves the original encoded frames and request timings
+for load replay.
+
+For environment rewards, use `--reward_type sparse` and omit the
+`--robometer_*` options. For a continuation, keep the same reward mode,
+model ID and training settings. Use the same host `RUN_DIR` and replace
+`--exp_name` with `--resume_dir /run/midas/experiments/mixer-robometer`.
+MiDAS restores existing samples and begins scoring the next collection batch.
+Switching reward mode or model requires a fresh run. For independent actor
+evaluation, use the checkpoint as shown above and omit the training worker
+and reward options. Evaluation reports the environment success rate.
+
+## Historical gRPC reward client
+
+For the historical gRPC transport, Python callers can supply a `training.reward_client.RewardClient(address, timeout)`
 to `collect_robocasa_vector_batch(..., reward_client=client)`. Own the client
 with a `with` block and call each returned trajectory's
 `trajectory["reward_scores"].results()` when the caller needs scores in
@@ -85,10 +181,8 @@ The Protobuf binding comes from MiDAS `5105571`, using the historical
 `reward_service/reward.proto` from StartLux `b64959a`. Replies expose the
 original `choice`, `raw_logprob`, or `progress` value. Use
 `reply.WhichOneof("value")` to identify which field is present. The historical live
-validation covered the ten-step pipeline. Live five-step scoring, a RoboRubric
-adapter, training CLI and client lifecycle integration, camera and frame
-selection, short prefixes, throughput, and conversion to training rewards
-remain future work.
+validation covered the ten-step pipeline. The HTTP trainer uses the separate
+RoboMeter client described above.
 
 ## PPU deployment
 
@@ -176,6 +270,10 @@ keeps JIT compilation enabled. The default optimization level and levels 1
 and 2 caused a compiler crash with llvmlite 0.44.0 on this host. Check the
 active containers and free resources before choosing a CPU set or card.
 The IDs and limits below are examples.
+
+The PPU launcher sets `IMAGEIO_FFMPEG_NO_PREVENT_SIGINT=1` so ImageIO
+can save evaluation videos without a Python callback before FFmpeg starts.
+Use `--save_eval_videos 0` to skip MP4 files while keeping evaluation metrics.
 
 After asset assembly, run this check as the same host user who will launch
 the simulation. The launcher uses that user's UID and GID inside the
