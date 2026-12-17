@@ -51,6 +51,7 @@ from training.evaluation.robocasa_official_policy import (
     create_official_policy,
 )
 from training.robometer_client import ROBOMETER_REWARD_FORMULA, RoboMeterClient
+from training.roborubric_client import RoboRubricClient, roborubric_reward_config
 from training.train_utils_sim import (
     collect_robocasa_vector_batch,
     trajwise_alternating_training_loop_residual,
@@ -173,6 +174,8 @@ def main_residual(variant):
     reward_config = sparse_reward if reward_type == "sparse" else {"mode": reward_type}
     if reward_type == "robometer":
         reward_config.update(model_id=variant.robometer_model_id, formula=ROBOMETER_REWARD_FORMULA)
+    elif reward_type == "roborubric":
+        reward_config = roborubric_reward_config(variant.roborubric_model_id)
     if native_target:
         variant.reward_config = reward_config
 
@@ -232,6 +235,13 @@ def main_residual(variant):
     resume_info = resolve_resume(resume_dir) if resume_dir else None
     if resume_info is not None:
         train_state = resume_info["train_state"]
+        if reward_type == "roborubric" and (
+            train_state.get("task") != variant.robocasa_env_name or train_state.get("seed") != variant.seed
+        ):
+            raise ValueError(
+                f"Snapshot task/seed {train_state.get('task')!r}/{train_state.get('seed')} differs from "
+                f"requested {variant.robocasa_env_name!r}/{variant.seed}."
+            )
         if native_target or "reward_config" in train_state:
             saved_reward = train_state.get("reward_config", sparse_reward)
             if saved_reward != reward_config:
@@ -935,12 +945,14 @@ def main_residual(variant):
     # Start scoring only after both evaluation-only entry points have returned.
     reward_client = None
     try:
-        if reward_type == "robometer":
-            reward_client = RoboMeterClient(
-                variant.robometer_url, variant.robometer_model_id,
-                variant.robometer_timeout_s,
-                variant.robometer_request_workers or variant.robocasa_num_envs,
-                record_dir=variant.robometer_record_dir,
+        if reward_type in {"robometer", "roborubric"}:
+            client_class = RoboMeterClient if reward_type == "robometer" else RoboRubricClient
+            reward_client = client_class(
+                getattr(variant, f"{reward_type}_url"),
+                getattr(variant, f"{reward_type}_model_id"),
+                getattr(variant, f"{reward_type}_timeout_s"),
+                getattr(variant, f"{reward_type}_request_workers") or variant.robocasa_num_envs,
+                record_dir=getattr(variant, f"{reward_type}_record_dir"),
             )
             collect_batch = partial(collect_batch, reward_client=reward_client)
         trajwise_alternating_training_loop_residual(

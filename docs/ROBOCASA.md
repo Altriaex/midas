@@ -69,6 +69,91 @@ python -m training.launch_train_sim "${common[@]}" \
 For a frozen-policy baseline, use `--eval_base_only 1` with the same
 `common` arguments and a separate output directory.
 
+## Single-GPU Lambda training with shared RoboRubric
+
+Use the Lambda deployment checkout at
+`/share/ml/zhangguoxi/jev-learning/midas-huawei-reward`. The Slurm job uses
+the existing MiDAS Python runtime, OpenPI cache, official `75000` weights,
+shared RoboCasa assets, and the submitting account's online SwanLab
+authentication. It uses one GPU for JAX and EGL with eight training
+environments.
+
+The job must reach the shared RoboRubric HTTP endpoint from its compute
+node. The model ID must match the `model` field in the service's health
+and scoring responses. Each worker sends the reset frame and every real block-end
+frame up to the current block. MiDAS adds normalized five-grade expected
+progress to the base reward only after receiving valid scores for the
+whole batch.
+
+```bash
+cd /share/ml/zhangguoxi/jev-learning/midas-huawei-reward
+args=(
+  --robocasa_env_name OpenDrawer --seed 0 --reward_type roborubric
+  --roborubric_url http://10.1.110.29:18201
+  --roborubric_model_id RoboRubric-4B-1208-soup
+  --roborubric_request_workers 8 --roborubric_timeout_s 300
+)
+bash deploy/lambda/submit.sh "${args[@]}" --exp_name rr4b-100k-OpenDrawer-s0
+```
+
+After the original job exits, resume from the same directory. MiDAS
+selects a complete snapshot and restores the learner, both replay pools,
+RNG state, online counters and online SwanLab run. Keep the original task,
+seed, model and scoring semantics.
+
+```bash
+root=/share/ml/zhangguoxi/jev-learning/experiments/midas/phase15
+bash deploy/lambda/submit.sh "${args[@]}" --resume_dir "$root/runs/rr4b-100k-OpenDrawer-s0"
+```
+
+For a seven-step integration run, use a fresh name and pass
+`--robocasa_horizon_cap 7 --robocasa_max_online_chunks 1 --eval_episodes 1`.
+This records one image sequence per trajectory for reconstruction of the
+original scoring requests. Use a fresh run name and omit the overrides
+when starting formal training.
+
+Under `experiments/midas/phase15`, `submissions.tsv` maps jobs to runs.
+`jobs/<job-id>/` contains the source copy, effective command, health JSON,
+GPU samples, training log and process exit status. Slurm initialization
+output is in `jobs/slurm-<job-id>.out`. Durable checkpoints, replay deltas
+and snapshot manifests are in `runs/<run-name>/`. Use `sacct -j <job-id>`
+to check scheduler termination.
+
+For independent evaluation, use the allocated GPU and the source copy
+from the training job. Set `training_job_id` to that job's Slurm ID,
+`run_checkpoint` to the selected residual checkpoint directory, and
+`eval_output_dir` to a fresh output directory. The example is for
+`OpenDrawer`, seed 0. Use the task and seed of the saved run.
+
+```bash
+root=/share/ml/zhangguoxi/jev-learning/experiments/midas/phase15
+runtime=/share/ml/zhangguoxi/startlux
+source "$runtime/experiments/midas-lambda-prep/experiments.env"
+cd "$root/jobs/${training_job_id:?Set the training job ID}/source"
+export PYTHONPATH="$PWD/robocasa:$PWD/openpi/src:$PWD/openpi/packages/openpi-client/src:$PWD"
+export JAX_PLATFORMS=cuda MUJOCO_GL=egl PYOPENGL_PLATFORM=egl MUJOCO_EGL_DEVICE_ID=0
+export TMPDIR="${eval_output_dir:?Set a fresh evaluation directory}/t"
+mkdir -p "$TMPDIR"
+
+"$MIDAS_PYTHON_BIN" -m training.launch_train_sim \
+  --env robocasa --robocasa_native_target --robocasa_split target \
+  --robocasa_env_name OpenDrawer --seed 0 \
+  --pi_05_ckpt_dir "$runtime/models/robocasa_pi05/75000" \
+  --robocasa_horizon_scale 1.5 --robocasa_horizon_cap 0 --robocasa_use_right_view 1 \
+  --query_freq 5 --chunk_len 5 --resize_image 100 --action_dim 7 \
+  --hidden_dims 512 --encoder_type small --use_vlm_embedding 1 --vlm_embedding_dim 1024 \
+  --predict_a_exec 0 --action_magnitude 1.0 --residual_alpha 0.1 --actor_pop_base_actions 0 \
+  --midas_num_samples 16 --midas_num_elites 8 --midas_num_grad_steps 30 \
+  --midas_step_size 0.001 --midas_use_trust_region 0 \
+  --eval_only 1 --eval_episodes 50 --save_eval_videos 0 \
+  --restore_checkpoint_path "${run_checkpoint:?Set the residual checkpoint directory}" \
+  --output_dir "$eval_output_dir"
+```
+
+The evaluation environment renders every control step. It measures
+RoboCasa success over 50 rollouts with the run's evaluation seed and
+uses the default environment reward mode.
+
 ## RoboMeter rewards on PPU
 
 The native target trainer defaults to `--reward_type sparse`. It can run

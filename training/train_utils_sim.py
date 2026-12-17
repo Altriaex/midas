@@ -45,7 +45,6 @@ from midas.utils.snapshots import (
     write_json_manifest,
 )
 from flax.core import frozen_dict
-from training.robometer_client import RoboMeterClient
 
 
 def _zero_pad_actions(actions, env_action_dim):
@@ -123,6 +122,8 @@ def _save_resume_snapshot(variant, agent, online_replay_buffer, success_replay_b
 
     if variant.get("reward_config") is not None:
         train_state["reward_config"] = variant.reward_config
+    if variant.get("reward_type") == "roborubric":
+        train_state.update(task=variant.robocasa_env_name, seed=variant.seed)
     if total_online_chunks is not None:
         train_state['total_online_chunks'] = int(total_online_chunks)
     if checkpoint_index is not None:
@@ -385,9 +386,11 @@ def _grouped_rollout_metrics(variant, agent, start_step, num_steps, sample_mixed
                         batches, batch,
                     )
 
-        if step == start_step and variant.get("reward_type") == "robometer":
+        reward_type = variant.get("reward_type")
+        if step == start_step and reward_type in {"robometer", "roborubric"}:
             # Log the existing draw and its staged [batch] slice without advancing the replay RNG.
-            print("[MIDAS RoboMeter critic batch] " + json.dumps({
+            service_name = "RoboMeter" if reward_type == "robometer" else "RoboRubric"
+            print(f"[MIDAS {service_name} critic batch] " + json.dumps({
                 "learner_step": step,
                 "sampled_rewards": first["rewards"].tolist(),
                 "staged_rewards": critic_batches["rewards"][0, 0].tolist(),
@@ -442,7 +445,8 @@ def trajwise_alternating_training_loop_residual(
     total_online_chunks = start_online_chunks
     online_chunk_limit = variant.get('robocasa_max_online_chunks', None)
     native_target = variant.get('robocasa_native_target', False)
-    use_robometer = variant.get("reward_type") == "robometer"
+    reward_type = variant.get("reward_type")
+    use_http_reward = reward_type in {"robometer", "roborubric"}
 
     i = start_step
 
@@ -559,9 +563,10 @@ def trajwise_alternating_training_loop_residual(
             rollout_seconds = collection_finished - cycle_started
 
             # Resolve every trajectory before changing rewards or inserting a single transition.
-            if use_robometer:
+            if use_http_reward:
                 waiting_started = time.monotonic()
                 histories = [traj.pop("reward_scores") for traj in trajectories]
+                client = histories[0].client
                 pending_at_collection_end = sum(
                     not future.done() for history in histories for future in history.scores
                 )
@@ -572,17 +577,28 @@ def trajwise_alternating_training_loop_residual(
                             raise ValueError(
                                 f"{history.trajectory_id}: {len(scores)} scores for {len(traj['actions'])} blocks"
                             )
+                        for block, score in enumerate(scores, start=1):
+                            env_step = min(block * variant.query_freq, traj["env_steps"])
+                            request_id = f"{history.trajectory_id}/b{block}/s{env_step}"
+                            if (
+                                score["request_id"] != request_id or score["model"] != client.model_id
+                                or score["frame_index"] != block or score["env_step"] != env_step
+                                or score["image_count"] != block + 1
+                            ):
+                                raise ValueError(f"{request_id}: score coordinates differ from the collected block")
                 except (RuntimeError, ValueError) as exc:
                     requests = [future for history in histories for future in history.scores]
                     settled = [future for future in requests if future.done() and not future.cancelled()]
                     errors = [str(future.exception()) for future in settled if future.exception() is not None]
-                    print("[MIDAS RoboMeter rejected batch] " + json.dumps({
+                    print(f"[MIDAS {client.service_name} rejected batch] " + json.dumps({
+                        "task": variant.robocasa_env_name_resolved,
                         "requests": len(requests),
                         "valid_responses": len(settled) - len(errors),
                         "failed_responses": len(errors),
                         "pending_responses": len(requests) - len(settled),
                         "errors": errors or [str(exc)],
                         "online_replay_size": len(online_replay_buffer),
+                        "success_replay_size": len(success_replay_buffer) if success_replay_buffer is not None else 0,
                         "total_online_chunks": total_online_chunks,
                         "learner_step": i,
                     }), flush=True)
@@ -599,7 +615,6 @@ def trajwise_alternating_training_loop_residual(
                         score["base_reward"] = float(base_rewards[block])
                         score["reward"] = float(traj["rewards"][block])
                         score["mask"] = float(traj["masks"][block])
-                client = histories[0].client
                 if client.record_dir is not None:
                     record_path = Path(client.record_dir) / f"{client.run_id}-batch{vector_batches}.json"
                     write_json_manifest({
@@ -622,15 +637,14 @@ def trajwise_alternating_training_loop_residual(
                             )
                         ],
                     }, record_path)
-                del histories, history
 
             insertion_started = time.monotonic()
             for worker, traj in enumerate(trajectories):
-                if use_robometer:
+                if use_http_reward:
                     online_start = len(online_replay_buffer)
                     success_start = len(success_replay_buffer) if success_replay_buffer is not None else None
                 add_online_data_to_buffer_residual(variant, traj, online_replay_buffer, success_replay_buffer)
-                if use_robometer:
+                if use_http_reward:
                     online_end = len(online_replay_buffer)
                     online_slice = slice(online_start, online_end)
                     success_range = None
@@ -650,7 +664,9 @@ def trajwise_alternating_training_loop_residual(
                         score["replay_reward"] = float(reward)
                         score["mc_return"] = float(mc_return)
                         score["success_replay_reward"] = success_reward
-                    print("[MIDAS RoboMeter trajectory] " + json.dumps({
+                    print(f"[MIDAS {client.service_name} trajectory] " + json.dumps({
+                        "task": variant.robocasa_env_name_resolved,
+                        "instruction": histories[worker].task,
                         "worker": worker,
                         "success": traj["is_success"],
                         "env_return": traj["episode_return"],
@@ -659,6 +675,8 @@ def trajwise_alternating_training_loop_residual(
                         "success_replay_range": success_range,
                         "blocks": scored_trajectories[worker],
                     }), flush=True)
+            if use_http_reward:
+                del histories, history
             replay_inserted = time.monotonic()
             insertion_seconds = replay_inserted - insertion_started
             batch_env_steps = sum(traj['env_steps'] for traj in trajectories)
@@ -876,7 +894,7 @@ def trajwise_alternating_training_loop_residual(
                     "snapshot_seconds": snapshot_seconds,
                     "cycle_seconds": cycle_finished - cycle_started,
                 }
-                if use_robometer:
+                if use_http_reward:
                     scores = [score for trajectory in scored_trajectories for score in trajectory]
                     progress = [score["progress"] for score in scores]
                     latency = [score["http_seconds"] for score in scores]
@@ -913,7 +931,7 @@ def trajwise_alternating_training_loop_residual(
                         "reward_request_throughput": len(scores) / record["cycle_seconds"],
                     })
                     wandb_logger.log({
-                        f"robometer/{key.removeprefix('reward_')}": value
+                        f"{reward_type}/{key.removeprefix('reward_')}": value
                         for key, value in record.items()
                         if key.startswith("reward_") or key == "block_throughput"
                     }, step=i)
@@ -1015,7 +1033,6 @@ def collect_robocasa_vector_batch(
     observations, reset_info = env.reset()
     reset_seconds = time.monotonic() - reset_started
     reward_batch = next(reward_client.batches) if reward_client is not None else None
-    use_robometer = isinstance(reward_client, RoboMeterClient)
     print(f"[Vector RoboCasa] initial episodes={[info.get('episode_id') for info in reset_info]} "
           f"reset_seconds={reset_seconds:.6f}")
     trajectories = [
@@ -1115,9 +1132,6 @@ def collect_robocasa_vector_batch(
                 continue
             final = finished or step + 1 == variant.max_timesteps
             history = traj["reward_scores"]
-            if not use_robometer:
-                history.record(observation, traj["env_steps"], final=final)
-                continue
             termination = None
             if final and reward_client.record_dir is not None:
                 if traj["is_success"]:
