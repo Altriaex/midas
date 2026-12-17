@@ -446,10 +446,22 @@ def trajwise_alternating_training_loop_residual(
 
     i = start_step
 
+    # Derive the last scheduled learner evaluation from the nominal update budget.
+    last_scheduled_eval_step = 0
+    if online_chunk_limit is not None and native_target and perform_control_evals and variant.eval_interval > 0:
+        nominal_update_steps = online_chunk_limit * variant.multi_grad_step
+        last_scheduled_eval_step = nominal_update_steps - nominal_update_steps % variant.eval_interval
+
+    def online_collection_finished():
+        return online_chunk_limit is not None and total_online_chunks >= online_chunk_limit
+
     def training_finished():
-        if online_chunk_limit is not None:
-            return total_online_chunks >= online_chunk_limit
-        return i > variant.max_steps
+        if online_chunk_limit is None:
+            return i > variant.max_steps
+        # Small collection-only runs may finish before replay is ready for learning.
+        return online_collection_finished() and (
+            i >= last_scheduled_eval_step or len(online_replay_buffer) <= variant.start_online_updates
+        )
 
     is_resumed = start_step > 0 or start_total_env_steps > 0
     if snapshot_state is None:
@@ -551,7 +563,11 @@ def trajwise_alternating_training_loop_residual(
     with tqdm(total=progress_total, initial=progress_start) as pbar:
         while not training_finished():
             cycle_started = time.monotonic()
-            if collect_batch is None:
+            collecting = not online_collection_finished()
+            if not collecting:
+                # A restored run can finish its scheduled updates from replay alone.
+                trajectories = []
+            elif collect_batch is None:
                 trajectories = [collect_traj_residual(variant, agent, env, i, agent_dp, agent_vlm=agent_vlm)]
             else:
                 trajectories = collect_batch(variant, agent, env, i, agent_dp)
@@ -559,7 +575,7 @@ def trajwise_alternating_training_loop_residual(
             rollout_seconds = collection_finished - cycle_started
 
             # Resolve every trajectory before changing rewards or inserting a single transition.
-            if use_robometer:
+            if use_robometer and collecting:
                 waiting_started = time.monotonic()
                 histories = [traj.pop("reward_scores") for traj in trajectories]
                 pending_at_collection_end = sum(
@@ -677,6 +693,9 @@ def trajwise_alternating_training_loop_residual(
                 num_gradsteps = variant.num_online_gradsteps_batch
             else:
                 num_gradsteps = batch_transitions * variant.multi_grad_step
+            if online_collection_finished():
+                # Finish the last scheduled evaluation without collecting extra samples.
+                num_gradsteps = max(num_gradsteps, last_scheduled_eval_step - i)
             before_updates = i
             critic_updates = actor_updates = 0
             eval_seconds = 0.0
@@ -795,7 +814,7 @@ def trajwise_alternating_training_loop_residual(
                                 # Scalar value (e.g., residual_alpha)
                                 wandb_logger.log({f'training/{k}': v}, step=i)
                         
-                        wandb_logger.log({
+                        replay_metrics = {
                             'replay_buffer_size': len(online_replay_buffer),
                             'success_buffer_size': len(success_replay_buffer) if success_replay_buffer is not None else 0,
                             'success_buffer_active': float(
@@ -803,9 +822,13 @@ def trajwise_alternating_training_loop_residual(
                                 and success_replay_buffer is not None 
                                 and len(success_replay_buffer) >= success_buffer_min_size
                             ),
-                            'episode_return (exploration)': np.mean([traj['episode_return'] for traj in trajectories]),
-                            'is_success (exploration)': np.mean([traj['is_success'] for traj in trajectories]),
-                        }, i)
+                        }
+                        if collecting:
+                            replay_metrics.update({
+                                'episode_return (exploration)': np.mean([traj['episode_return'] for traj in trajectories]),
+                                'is_success (exploration)': np.mean([traj['is_success'] for traj in trajectories]),
+                            })
+                        wandb_logger.log(replay_metrics, i)
 
                     if i % variant.eval_interval == 0:
                         wandb_logger.log({'num_online_samples': len(online_replay_buffer)}, step=i)
@@ -859,7 +882,7 @@ def trajwise_alternating_training_loop_residual(
                     "collection_finished_at": collection_finished,
                     "replay_inserted_at": replay_inserted,
                     "cycle_finished_at": cycle_finished,
-                    "first_collection": vector_batches == 0,
+                    "first_collection": collecting and vector_batches == 0,
                     "first_update": i > before_updates and not vector_update_seen,
                     "trajectories": len(trajectories),
                     "env_steps": batch_env_steps,
@@ -876,7 +899,7 @@ def trajwise_alternating_training_loop_residual(
                     "snapshot_seconds": snapshot_seconds,
                     "cycle_seconds": cycle_finished - cycle_started,
                 }
-                if use_robometer:
+                if use_robometer and collecting:
                     scores = [score for trajectory in scored_trajectories for score in trajectory]
                     progress = [score["progress"] for score in scores]
                     latency = [score["http_seconds"] for score in scores]
