@@ -4,6 +4,7 @@ set -euo pipefail
 # Parse one native task, an explicit service, and exactly one run selector.
 source_repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 root=/share/ml/zhangguoxi/jev-learning/experiments/midas/phase15
+prefix=p15 rubric_path=
 runtime=/share/ml/zhangguoxi/startlux
 task= seed= reward_type= url= model= exp_name= resume_dir=
 workers=8 timeout=300 horizon_cap=0 online_chunks=100000 eval_episodes=50 warmup_steps=2000 time_limit=20:00:00
@@ -18,6 +19,16 @@ while (( $# )); do
         --reward_type) reward_type=$2 ;;
         --roborubric_url) url=$2 ;;
         --roborubric_model_id) model=$2 ;;
+        --roborubric_rubric_path)
+            [[ -f $2 && -r $2 ]] || { printf 'Unreadable rubric: %s\n' "$2" >&2; exit 2; }
+            rubric_path=$(readlink -f -- "$2")
+            case "$rubric_path" in
+                *.json|*.jsonl) ;;
+                *) printf 'Expected a .json or .jsonl rubric file.\n' >&2; exit 2 ;;
+            esac
+            root=/share/ml/zhangguoxi/jev-learning/experiments/midas/phase16
+            prefix=p16
+            ;;
         --roborubric_request_workers) workers=$2 ;;
         --roborubric_timeout_s) timeout=$2 ;;
         --exp_name) exp_name=$2 ;;
@@ -91,7 +102,7 @@ exec 9<"$root"
 flock -x 9
 : >> "$root/submissions.tsv"
 queue=$(squeue -h -u zhangguoxi,chenyiyang,liuxiaopeng1,chenpeixin -o '%i|%u|%T|%j')
-job_name=p15-$run_name
+job_name=$prefix-$run_name
 if printf '%s\n' "$queue" | awk -F'|' -v name="$job_name" '$4 == name {found=1} END {exit !found}'; then
     printf 'A job already owns run %s.\n' "$run_name" >&2
     exit 2
@@ -104,20 +115,34 @@ fi
 run_dir=$root/runs/$run_name
 if [[ $mode == new ]]; then
     mkdir "$run_dir"
+    # Freeze the selected file before queueing the new run.
+    if [[ -n $rubric_path ]]; then
+        archive=$run_dir/rubric.${rubric_path##*.}
+        cp -- "$rubric_path" "$archive"
+        chmod u+w,a+r "$archive"
+        printf '%s\n' "$rubric_path" > "$run_dir/rubric_source.txt"
+        chmod a+r "$run_dir/rubric_source.txt"
+        rubric_path=$archive
+    fi
 elif ! compgen -G "$run_dir/train_state/*.json" >/dev/null; then
     printf 'No snapshot manifest in %s.\n' "$run_dir" >&2
     exit 2
 fi
 
-# Request the phase 15 single-GPU resource allocation.
+# Request the same single-GPU allocation for both reward modes.
 if ! job_id=$(sbatch --parsable --account=research --partition=DGX,HGX --qos=lv0b \
     --nodes=1 --ntasks=1 --gres=gpu:1 --cpus-per-task=16 --mem=100G --time="$time_limit" \
     --exclude=hgx-hyperplane01,hgx-hyperplane07,dgx-hyperplane13 --open-mode=append --export=ALL \
     --chdir="$source_repo" --job-name="$job_name" --output="$root/jobs/slurm-%j.out" \
     "$source_repo/deploy/lambda/train.slurm" "$source_repo" "$root" "$mode" "$run_name" \
     "$task" "$seed" "$url" "$model" "$workers" "$timeout" "$horizon_cap" \
-    "$online_chunks" "$eval_episodes" "$warmup_steps"); then
-    if [[ $mode == new ]]; then rmdir "$run_dir"; fi
+    "$online_chunks" "$eval_episodes" "$warmup_steps" "$rubric_path"); then
+    if [[ $mode == new ]]; then
+        if [[ -n $rubric_path ]]; then
+            rm -f -- "$archive" "$run_dir/rubric_source.txt"
+        fi
+        rmdir "$run_dir"
+    fi
     exit 1
 fi
 job_id=${job_id%%;*}

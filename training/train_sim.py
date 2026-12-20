@@ -51,7 +51,11 @@ from training.evaluation.robocasa_official_policy import (
     create_official_policy,
 )
 from training.robometer_client import ROBOMETER_REWARD_FORMULA, RoboMeterClient
-from training.roborubric_client import RoboRubricClient, roborubric_reward_config
+from training.roborubric_client import (
+    RoboRubricClient,
+    load_roborubric_rubric,
+    roborubric_reward_config,
+)
 from training.train_utils_sim import (
     collect_robocasa_vector_batch,
     trajwise_alternating_training_loop_residual,
@@ -169,13 +173,43 @@ def main_residual(variant):
     use_official_policy = variant.get('robocasa_eval_official_policy', False)
     native_target = variant.get('robocasa_native_target', False)
     collect_batch = None
+    custom_rubric = None
+    if variant.env == "robocasa":
+        from robocasa.utils.dataset_registry import TASK_SET_REGISTRY
+
+        # Resolve robocasa_env_name: may be a task set name or a direct env name
+        robocasa_env_name = variant.robocasa_env_name
+        if robocasa_env_name in TASK_SET_REGISTRY:
+            resolved_names = TASK_SET_REGISTRY[robocasa_env_name]
+            assert len(resolved_names) == 1, (
+                f"Task set '{robocasa_env_name}' contains {len(resolved_names)} envs "
+                f"({resolved_names}); single-task residual RL requires exactly one env. "
+                f"Pass a direct env name instead."
+            )
+            robocasa_env_name = resolved_names[0]
+        variant.robocasa_env_name_resolved = robocasa_env_name
+
+        if variant.get("roborubric_rubric_path") is not None:
+            from training.robocasa_instructions import (
+                enumerate_possible_instructions,
+                supports_instruction_enumeration,
+            )
+
+            possible_instructions = None
+            if supports_instruction_enumeration(robocasa_env_name):
+                possible_instructions = set(enumerate_possible_instructions(robocasa_env_name))
+            custom_rubric = load_roborubric_rubric(
+                variant.roborubric_rubric_path, robocasa_env_name, possible_instructions
+            )
+
+    # Normalize the full reward contract before selecting a replay snapshot.
     sparse_reward = {"mode": "sparse", "formula": "r_env"}
     reward_type = variant.get("reward_type", "sparse")
     reward_config = sparse_reward if reward_type == "sparse" else {"mode": reward_type}
     if reward_type == "robometer":
         reward_config.update(model_id=variant.robometer_model_id, formula=ROBOMETER_REWARD_FORMULA)
     elif reward_type == "roborubric":
-        reward_config = roborubric_reward_config(variant.roborubric_model_id)
+        reward_config = roborubric_reward_config(variant.roborubric_model_id, custom_rubric)
     if native_target:
         variant.reward_config = reward_config
 
@@ -245,8 +279,28 @@ def main_residual(variant):
         if native_target or "reward_config" in train_state:
             saved_reward = train_state.get("reward_config", sparse_reward)
             if saved_reward != reward_config:
+                # Report the first changed field without printing the entire prompt catalog.
+                fields = ("mode", "rubric_mode", "model_id", "method", "robocasa_env_name")
+                summaries = []
+                for config in (saved_reward, reward_config):
+                    summary = {key: config.get(key) for key in fields}
+                    summary["instructions"] = len(config.get("rubrics_by_instruction", {}))
+                    summaries.append(summary)
+                difference = next(
+                    key for key in sorted(saved_reward.keys() | reward_config.keys())
+                    if key not in saved_reward or key not in reward_config or saved_reward[key] != reward_config[key]
+                )
+                if difference == "rubrics_by_instruction":
+                    before = saved_reward.get(difference, {})
+                    after = reward_config.get(difference, {})
+                    prompt = next(
+                        key for key in sorted(before.keys() | after.keys())
+                        if key not in before or key not in after or before[key] != after[key]
+                    )
+                    difference = f"{difference}[{prompt!r}]"
                 raise ValueError(
-                    f"Replay reward configuration differs: saved {saved_reward}, requested {reward_config}. "
+                    f"Replay reward configuration differs at {difference}: "
+                    f"saved {summaries[0]}, requested {summaries[1]}. "
                     "Use a new experiment directory for a different reward."
                 )
         if (
@@ -357,23 +411,10 @@ def main_residual(variant):
         print(f"Libero environment initialized (suite={task_suite_name}, task_id={task_id}): {task_description}")
     elif variant.env == 'robocasa':
         import gymnasium
-        from robocasa.utils.dataset_registry import TASK_SET_REGISTRY
         from robocasa.utils.dataset_registry_utils import get_task_horizon
         from robocasa.utils.env_utils import convert_action
         from training.robocasa_target_vector_env import make_robocasa_target_env
         from training.robocasa_vector_env import make_robocasa_env, make_robocasa_vector_env
-
-        # Resolve robocasa_env_name: may be a task set name or a direct env name
-        robocasa_env_name = variant.robocasa_env_name
-        if robocasa_env_name in TASK_SET_REGISTRY:
-            resolved_names = TASK_SET_REGISTRY[robocasa_env_name]
-            assert len(resolved_names) == 1, (
-                f"Task set '{robocasa_env_name}' contains {len(resolved_names)} envs "
-                f"({resolved_names}); single-task residual RL requires exactly one env. "
-                f"Pass a direct env name instead."
-            )
-            robocasa_env_name = resolved_names[0]
-        variant.robocasa_env_name_resolved = robocasa_env_name
 
         num_envs = variant.get("robocasa_num_envs", 0)
         if native_target:
@@ -953,6 +994,7 @@ def main_residual(variant):
                 getattr(variant, f"{reward_type}_timeout_s"),
                 getattr(variant, f"{reward_type}_request_workers") or variant.robocasa_num_envs,
                 record_dir=getattr(variant, f"{reward_type}_record_dir"),
+                **({"custom_rubric": custom_rubric} if reward_type == "roborubric" else {}),
             )
             collect_batch = partial(collect_batch, reward_client=reward_client)
         trajwise_alternating_training_loop_residual(

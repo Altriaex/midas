@@ -69,6 +69,34 @@ python -m training.launch_train_sim "${common[@]}" \
 For a frozen-policy baseline, use `--eval_base_only 1` with the same
 `common` arguments and a separate output directory.
 
+## Frozen BC rollouts on guoxi-desktop-2
+
+Use the mounted experiment share for a fresh output directory and all
+caches. The existing BC environment supplies the RoboCasa interpreter,
+tokenizer and FFmpeg. The launcher checks object XML write access, leaves
+GPU memory for EGL and uses one worker to avoid duplicate reset streams.
+Seed 0 maps to evaluation seed 1000003. The official policy replans every
+five steps and executes all 12 action dimensions.
+
+```bash
+cd /home/bigai/Projects/jev-learning/midas-huawei-reward
+root=/mnt/bigai_ml/zhangguoxi/experiments/midas/phase16_bc_rollouts_s0
+bash deploy/local/collect_bc_rollouts.sh \
+  --env_script /home/bigai/Projects/jev-learning/.bc/env.sh \
+  --robocasa_env_name OpenDrawer --seed 0 --eval_episodes 50 \
+  --pi_05_ckpt_dir /mnt/bigai_ml/zhangguoxi/models/robocasa_pi05/75000 \
+  --output_dir "$root/OpenDrawer" --cache_dir "$root/.cache"
+```
+
+For a small check, set `--eval_episodes 2` and choose a separate output
+directory. Check `exit-status` and `collect.log`. Each `video_path` in
+`summary.csv` and `summary.json` points to a relative 256×256 left-view
+MP4 at 20 FPS with one reset frame and one frame per step, including the
+terminal observation. Skip the final CSV `AGGREGATE` row and read 0/1 as
+failure/success. The sorted prompts in `possible_instructions.json` and
+`summary.json` cover the whole task. These rollouts are for rubric
+generation and never preload the training replay buffer.
+
 ## Single-GPU Lambda training with shared RoboRubric
 
 Use the Lambda deployment checkout at
@@ -81,7 +109,7 @@ environments.
 The job must reach the shared RoboRubric HTTP endpoint from its compute
 node. The model ID must match the `model` field in the service's health
 and scoring responses. Each worker sends the reset frame and every real block-end
-frame up to the current block. MiDAS adds normalized five-grade expected
+frame up to the current block. By default, MiDAS adds normalized five-grade expected
 progress to the base reward only after receiving valid scores for the
 whole batch.
 
@@ -119,6 +147,43 @@ output is in `jobs/slurm-<job-id>.out`. Durable checkpoints, replay deltas
 and snapshot manifests are in `runs/<run-name>/`. Use `sacct -j <job-id>`
 to check scheduler termination.
 
+### Task-specific static rubrics
+
+Use the same `args` above for OpenDrawer. Supply a UTF-8 JSON object or
+a JSONL file containing exactly one match for the resolved
+`robocasa_env_name`. Each task needs a nonempty `method` such as
+`symbolic_hard_neg_1p1n`. Map every legal prompt verbatim in
+`rubrics_by_instruction` to a nonempty `goal` and two or more `levels`
+with consecutive integer `level` values starting at 1 and nonempty
+`description` strings. The loader rejects missing coverage before sampling.
+An unknown prompt or invalid score rejects the entire batch. For K levels,
+the expected progress uses zero-based weights from 0 to 1 in equal steps.
+
+```bash
+root=/share/ml/zhangguoxi/jev-learning/experiments/midas/phase16
+name=rr4b-1p1n-100k-OpenDrawer-s0
+bash deploy/lambda/submit.sh "${args[@]}" --exp_name "$name" \
+  --roborubric_rubric_path "$root/rubrics/task_rubric.json" --time 24:00:00
+```
+
+The phase16 tree must grant all four project accounts inherited read and
+write access. Submission records the original path in `rubric_source.txt`
+and copies the rubric into the run. Each job reads its own archived copy.
+Use the seven-step overrides above with a separate name for a short check.
+After the job exits, explicitly pass the saved file to resume.
+
+```bash
+run="$root/runs/$name"
+bash deploy/lambda/submit.sh "${args[@]}" --resume_dir "$run" \
+  --roborubric_rubric_path "$run/rubric.json" --time 24:00:00
+```
+
+For JSONL use `rubric.jsonl`. Replay requires the same model, method, task,
+normalized prompts, criteria and provenance in `reward_config`. File paths
+may differ. Omitting the flag selects the original phase15 five-grade runs.
+
+### Independent evaluation
+
 For independent evaluation, use the allocated GPU and the source copy
 from the training job. Set `training_job_id` to that job's Slurm ID,
 `run_checkpoint` to the selected residual checkpoint directory, and
@@ -153,6 +218,76 @@ mkdir -p "$TMPDIR"
 The evaluation environment renders every control step. It measures
 RoboCasa success over 50 rollouts with the run's evaluation seed and
 uses the default environment reward mode.
+
+## PPU route A with task-specific RoboRubric rewards
+
+Use the independent checkout below. Keep the checkout mounted by active
+RoboMeter containers unchanged. Set `PPU_CARD` to an idle physical card,
+`PPU_PORT` to the local eight-frame service port and `RUBRIC_JSON` to
+the OpenDrawer JSON file described under [Task-specific static rubrics](#task-specific-static-rubrics).
+Verify that `/health` reports a ready SystemOne model matching the ID
+below, score temperature 1 and `implicit_image_max_frames=8`. The client
+sends all endpoint frames. The service samples up to eight.
+
+Choose a fresh run name unique across containers. Archive the dictionary
+once and provide online SwanLab credentials in the run cache before launch.
+Set `SWANLAB_NETRC` to the existing credential file.
+
+```bash
+cd /data/jev_learning/midas-huawei-reward
+RUN_NAME=rr4b-1p1n-100k-OpenDrawer-s0
+RUN_DIR=/data2/jev_learning/experiments/midas/$RUN_NAME
+: "${PPU_CARD:?}" "${PPU_PORT:?}" "${RUBRIC_JSON:?}" "${SWANLAB_NETRC:?}"
+
+mkdir "$RUN_DIR" || exit 1
+install -Dm600 "$SWANLAB_NETRC" "$RUN_DIR/cache/.swanlab/.netrc" || exit 1
+cp -- "$RUBRIC_JSON" "$RUN_DIR/rubric.json" || exit 1
+
+common=(
+  --env robocasa --robocasa_native_target
+  --pi_05_ckpt_dir /models/75000 --robocasa_env_name OpenDrawer --robocasa_split target
+  --robocasa_horizon_scale 1.5 --robocasa_horizon_cap 0 --robocasa_use_right_view 1
+  --robocasa_num_envs 8 --robocasa_group_updates --robocasa_max_online_chunks 100000
+  --robocasa_skip_demo_preload --query_freq 5 --chunk_len 5
+  --seed 0 --batch_size 64
+  --max_steps 2500000 --start_online_updates 500 --bc_warmup_steps 2000
+  --eval_episodes 50 --save_eval_videos 0
+  --bc_warmup_num_critic_updates 8 --bc_warmup_num_actor_updates 8
+  --num_critic_updates 30 --num_actor_updates 10
+  --eval_interval 25000 --log_interval 500
+  --checkpoint_interval 20000 --keep_checkpoint_interval 100000
+  --discount 0.999 --multi_grad_step 1 --action_dim 7
+  --action_magnitude 1.0 --hidden_dims 512 --encoder_type small --residual_alpha 0.1
+  --use_zero_residual_initially 1 --use_huber_loss 0 --bc_reg_coeff 0.0 --bc_on_success_only 1
+  --success_buffer_ratio 0.20 --success_buffer_min_size 20 --predict_a_exec 0
+  --midas_num_samples 16 --midas_num_elites 8 --midas_num_grad_steps 30
+  --midas_step_size 0.001 --midas_use_trust_region 0 --tau 0.05
+  --use_vlm_embedding 1 --vlm_embedding_dim 1024 --actor_pop_base_actions 0
+  --reward_type roborubric --roborubric_url "http://127.0.0.1:$PPU_PORT"
+  --roborubric_model_id RoboRubric-4B-1208-soup
+  --roborubric_rubric_path /run/midas/rubric.json
+  --roborubric_request_workers 8 --roborubric_timeout_s 300
+)
+
+bash deploy/ppu/run.sh rl "$RUN_DIR" "$PPU_CARD" -- "${common[@]}" --exp_name "$RUN_NAME"
+```
+
+After the previous container exits, keep the same run directory and
+`common` arguments, including the archived dictionary. Select an idle
+card again. The launcher mounts the run directory at `/run/midas`.
+Resume checks the dictionary contents and provenance against the snapshot.
+
+```bash
+bash deploy/ppu/run.sh rl "$RUN_DIR" "$PPU_CARD" -- "${common[@]}" \
+  --resume_dir "/run/midas/experiments/$RUN_NAME"
+```
+
+For a short check, use a separate run name, set the horizon cap to 7,
+the online chunk budget and evaluation episodes to 1, and set
+`--start_online_updates 0` so each short batch advances the checkpoint
+step. Add
+`--roborubric_record_dir /run/midas/reward`. For a further batch set the
+cumulative budget to the saved `total_online_chunks` plus one.
 
 ## RoboMeter rewards on PPU
 

@@ -122,6 +122,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--robometer_record_dir", help="Write original RoboMeter inputs and timing to this directory")
     parser.add_argument("--roborubric_url", help="Base HTTP URL for RoboRubric")
     parser.add_argument("--roborubric_model_id", help="Expected model identifier returned by RoboRubric")
+    parser.add_argument("--roborubric_rubric_path", default=None,
+                        help="Optional task-level static rubric JSON/JSONL for RoboRubric")
     parser.add_argument("--roborubric_timeout_s", type=float, default=300.0,
                         help="RoboRubric HTTP timeout in seconds")
     parser.add_argument("--roborubric_request_workers", type=int,
@@ -288,6 +290,11 @@ def parse_args(argv: list[str] | None = None):
         "robocasa_use_right_view",
     ):
         variant[key] = bool(variant[key])
+    if variant.roborubric_rubric_path is not None:
+        if variant.reward_type != "roborubric":
+            parser.error("--roborubric_rubric_path requires --reward_type roborubric")
+        if not variant.roborubric_rubric_path.strip():
+            parser.error("--roborubric_rubric_path must be non-empty")
     if variant.demo_bc_warmup_utd <= 0:
         variant.demo_bc_warmup_utd = variant.multi_grad_step
     if variant.eval_base_only:

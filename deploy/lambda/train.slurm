@@ -16,6 +16,7 @@ horizon_cap=${11}
 online_chunks=${12}
 eval_episodes=${13}
 warmup_steps=${14}
+rubric_path=${15}
 runtime=/share/ml/zhangguoxi/startlux
 job_dir=$root/jobs/${SLURM_JOB_ID:?}
 run_dir=$root/runs/$run_name
@@ -147,6 +148,15 @@ command=(
     --reward_type roborubric --roborubric_url "$ROBORUBRIC_URL" --roborubric_model_id "$model"
     --roborubric_request_workers "$workers" --roborubric_timeout_s "$timeout" "${record_args[@]}"
 )
+# Read the same archived criteria that will be used to explain this job's scores.
+if [[ -n $rubric_path ]]; then
+    [[ -f $rubric_path && -r $rubric_path ]] || { printf 'Unreadable rubric: %s\n' "$rubric_path" >&2; exit 2; }
+    archive=$job_dir/rubric.${rubric_path##*.}
+    rm -f -- "$archive"
+    cp -- "$rubric_path" "$archive"
+    chmod u+w,a+r "$archive"
+    command+=(--roborubric_rubric_path "$archive")
+fi
 printf '%q ' "${command[@]}" > "$job_dir/command.sh"
 printf '\n' >> "$job_dir/command.sh"
 "${command[@]}"

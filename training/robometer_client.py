@@ -144,7 +144,7 @@ class PrefixRewardClient:
                 reported_model = result.get("model") if isinstance(result, dict) else None
                 raise ValueError(f"expected model {self.model_id!r}, got {reported_model!r}")
 
-            score = self.parse_score(result, image_count)
+            score = self.parse_score(result, image_count, task=task)
         except (OSError, HTTPException, ValueError, KeyError, TypeError) as exc:
             http_seconds = (finished if finished is not None else time.monotonic()) - started
             raise RuntimeError(
@@ -181,7 +181,7 @@ class RoboMeterClient(PrefixRewardClient):
     def request_fields(self, task, images):
         return {"task": task, "images": images}
 
-    def parse_score(self, result, image_count):
+    def parse_score(self, result, image_count, task=None):
         cutoff_frame = image_count - 1
         # The service may return a subsampled curve in original request coordinates.
         points = result.get("points")
