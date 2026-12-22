@@ -140,7 +140,7 @@ def load_roborubric_rubric(path, robocasa_env_name, possible_instructions):
     }
 
 
-def roborubric_reward_config(model_id, custom_rubric=None):
+def roborubric_reward_config(model_id, custom_rubric=None, synthesis_fields=None):
     """Record the reward semantics needed to decide replay compatibility."""
     if custom_rubric is not None:
         return {
@@ -158,6 +158,7 @@ def roborubric_reward_config(model_id, custom_rubric=None):
             "method": custom_rubric["method"],
             "rubrics_by_instruction": custom_rubric["normalized_rubrics"],
             "provenance": custom_rubric["provenance"],
+            **(synthesis_fields or {}),
         }
     return {
         "mode": "roborubric",
@@ -170,6 +171,7 @@ def roborubric_reward_config(model_id, custom_rubric=None):
         "temperature": SCORE_TEMPERATURE,
         "think_mode": "never",
         "weights": SCORE_WEIGHTS,
+        **(synthesis_fields or {}),
     }
 
 

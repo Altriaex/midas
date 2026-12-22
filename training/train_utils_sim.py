@@ -45,6 +45,7 @@ from midas.utils.snapshots import (
     write_json_manifest,
 )
 from flax.core import frozen_dict
+from training.reward_synthesis import REWARD_SYNTHESIS_ADDITIVE, synthesize_chunk_rewards
 
 
 def _zero_pad_actions(actions, env_action_dim):
@@ -622,12 +623,23 @@ def trajwise_alternating_training_loop_residual(
                 reward_finished = time.monotonic()
                 wait_seconds = reward_finished - waiting_started
 
-                # Combine [block] progress with the original [block] sparse reward.
+                # Combine [block] scores only after validating the entire batch.
+                reward_synthesis = variant.get("reward_synthesis", REWARD_SYNTHESIS_ADDITIVE)
+                block_discount = variant.discount ** variant.query_freq
                 for scores, traj in zip(scored_trajectories, trajectories, strict=True):
                     progress = np.asarray([score["progress"] for score in scores])
                     base_rewards = traj["rewards"]
-                    traj["rewards"] = base_rewards + progress
+                    synthesized_rewards, prev_progress, shaping_rewards = synthesize_chunk_rewards(
+                        base_rewards,
+                        traj["masks"],
+                        progress,
+                        synthesis=reward_synthesis,
+                        block_discount=block_discount,
+                    )
+                    traj["rewards"] = synthesized_rewards
                     for block, score in enumerate(scores):
+                        score["prev_progress"] = float(prev_progress[block])
+                        score["shaping_reward"] = float(shaping_rewards[block])
                         score["base_reward"] = float(base_rewards[block])
                         score["reward"] = float(traj["rewards"][block])
                         score["mask"] = float(traj["masks"][block])
@@ -944,6 +956,7 @@ def trajwise_alternating_training_loop_residual(
                         "reward_finished_at": reward_finished,
                         "reward_pending_at_collection_end": pending_at_collection_end,
                         "reward_progress_mean": float(np.mean(progress)),
+                        "reward_shaping_mean": float(np.mean([score["shaping_reward"] for score in scores])),
                         "reward_progress_min": min(progress),
                         "reward_progress_max": max(progress),
                         "reward_base_mean": float(np.mean([score["base_reward"] for score in scores])),

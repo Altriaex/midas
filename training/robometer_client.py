@@ -13,8 +13,10 @@ from uuid import uuid4
 
 from PIL import Image
 
+from training.reward_synthesis import ADDITIVE_REWARD_FORMULA
 
-ROBOMETER_REWARD_FORMULA = "r_env + p_k"
+
+ROBOMETER_REWARD_FORMULA = ADDITIVE_REWARD_FORMULA
 
 
 def _encode_left_view(observation, position):

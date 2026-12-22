@@ -180,7 +180,37 @@ bash deploy/lambda/submit.sh "${args[@]}" --resume_dir "$run" \
 
 For JSONL use `rubric.jsonl`. Replay requires the same model, method, task,
 normalized prompts, criteria and provenance in `reward_config`. File paths
-may differ. Omitting the flag selects the original phase15 five-grade runs.
+may differ. With the default `--reward_synthesis additive`, five-grade runs
+use `phase15` (`p15`) and custom rubrics use `phase16` (`p16`). Both retain
+their original training commands and snapshot fields.
+
+### Shifted potential rewards
+
+For RoboRubric and RoboMeter, `additive` adds raw progress \(p_k\) to the
+environment reward. Select `--reward_synthesis shifted_pbrs` to use
+\(r_k=-m_k+(1-p_{k-1})-g m_k(1-p_k)\), with \(g=\text{discount}^{\text{query\_freq}}\)
+and a fixed coefficient of one. This adds no tunable parameters. Each trajectory
+starts at \(p_0=0\) without a separate reset-frame request. Only true success
+sets the bootstrap mask \(m_k\) to zero. A timeout keeps the mask at one and
+uses the final progress score.
+
+On Lambda, either rubric format uses `phase17` and the `p17` job prefix for
+shifted PBRS. Use the OpenDrawer `args` above and a fresh name. Run the
+resume command only after the original job exits.
+
+```bash
+root=/share/ml/zhangguoxi/jev-learning/experiments/midas/phase17
+name=rr4b-pbrs-100k-OpenDrawer-s0
+bash deploy/lambda/submit.sh "${args[@]}" --reward_synthesis shifted_pbrs --exp_name "$name"
+bash deploy/lambda/submit.sh "${args[@]}" --reward_synthesis shifted_pbrs --resume_dir "$root/runs/$name"
+```
+
+For a custom rubric, add `--roborubric_rubric_path` with the source file on
+first submission and the archived file under `$root/runs/$name` on resume.
+Keep `--reward_synthesis`, `--discount` and the execution horizon unchanged.
+Lambda sets the discount to 0.999 and executes five steps per chunk.
+Snapshots with different synthesis modes or shifted PBRS discounts or
+horizons cannot share replay.
 
 ### Independent evaluation
 
@@ -272,6 +302,11 @@ common=(
 bash deploy/ppu/run.sh rl "$RUN_DIR" "$PPU_CARD" -- "${common[@]}" --exp_name "$RUN_NAME"
 ```
 
+For [shifted potential rewards](#shifted-potential-rewards), add
+`--reward_synthesis shifted_pbrs` to `common` before starting a fresh run.
+Keep this flag and `--discount 0.999` in `common` on resume. Omitting the
+flag keeps the original additive recipe for either rubric format.
+
 After the previous container exits, keep the same run directory and
 `common` arguments, including the archived dictionary. Select an idle
 card again. The launcher mounts the run directory at `/run/midas`.
@@ -293,11 +328,12 @@ cumulative budget to the saved `total_online_chunks` plus one.
 
 The native target trainer defaults to `--reward_type sparse`. It can run
 without a reward service. Native seven-dimensional residual runs can select
-`--reward_type robometer` to add one RoboMeter progress value to each chunk's
-environment reward. The sampler sends the initial left camera image and every
-actual chunk-end image to date. When a chunk ends early, its request includes
-the final image from that step. The whole collection batch must have valid
-scores before any of its transitions enter replay.
+`--reward_type robometer` to score each chunk. The default `additive` mode
+adds the predicted progress to the environment reward. The sampler sends
+the initial left camera image and every actual chunk-end image to date.
+When a chunk ends early, its request includes the final image from that step.
+The whole collection batch must have valid scores before any of its
+transitions enter replay.
 
 Start the existing RoboRubric service on a separate PPU on the same host.
 The RoboMeter-4B deployment uses the Alibaba Cloud vLLM SAIL image below.
@@ -368,6 +404,12 @@ bash deploy/ppu/run.sh rl "$RUN_DIR" "$PPU_CARD" -- \
   --robometer_model_id "$MODEL_ID" --robometer_timeout_s 300 \
   --exp_name mixer-robometer
 ```
+
+To train with [shifted potential rewards](#shifted-potential-rewards), use a
+fresh `RUN_DIR`, replace the experiment name with `mixer-robometer-pbrs` and
+add `--reward_synthesis shifted_pbrs --discount 0.999` after `--`. Keep both
+options when replacing `--exp_name mixer-robometer-pbrs` with
+`--resume_dir /run/midas/experiments/mixer-robometer-pbrs`.
 
 Use `--robometer_request_workers N` to set the HTTP worker count independently
 of simulator workers. By default MiDAS uses one request worker per environment.

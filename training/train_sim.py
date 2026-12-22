@@ -50,6 +50,11 @@ from training.evaluation.robocasa_official_policy import (
     OFFICIAL_POLICY_MODEL,
     create_official_policy,
 )
+from training.reward_synthesis import (
+    REWARD_SYNTHESIS_ADDITIVE,
+    REWARD_SYNTHESIS_SHIFTED_PBRS,
+    shifted_pbrs_reward_config_fields,
+)
 from training.robometer_client import ROBOMETER_REWARD_FORMULA, RoboMeterClient
 from training.roborubric_client import (
     RoboRubricClient,
@@ -202,23 +207,30 @@ def main_residual(variant):
                 variant.roborubric_rubric_path, robocasa_env_name, possible_instructions
             )
 
-    # Normalize the full reward contract before selecting a replay snapshot.
-    sparse_reward = {"mode": "sparse", "formula": "r_env"}
-    reward_type = variant.get("reward_type", "sparse")
-    reward_config = sparse_reward if reward_type == "sparse" else {"mode": reward_type}
-    if reward_type == "robometer":
-        reward_config.update(model_id=variant.robometer_model_id, formula=ROBOMETER_REWARD_FORMULA)
-    elif reward_type == "roborubric":
-        reward_config = roborubric_reward_config(variant.roborubric_model_id, custom_rubric)
-    if native_target:
-        variant.reward_config = reward_config
-
     # Match official five-step replanning without changing the model prediction horizon.
     if native_target or (use_official_policy and not eval_base_only):
         variant.chunk_len = 5
         variant.query_freq = variant.chunk_len
         print(f"Official RoboCasa prediction horizon: {OFFICIAL_POLICY_MODEL.action_horizon}; "
               f"execution horizon: {variant.query_freq}")
+
+    # Normalize the full reward contract before selecting a replay snapshot.
+    synthesis_fields = None
+    if variant.get("reward_synthesis", REWARD_SYNTHESIS_ADDITIVE) == REWARD_SYNTHESIS_SHIFTED_PBRS:
+        synthesis_fields = shifted_pbrs_reward_config_fields(variant.discount, variant.query_freq)
+    sparse_reward = {"mode": "sparse", "formula": "r_env"}
+    reward_type = variant.get("reward_type", "sparse")
+    reward_config = sparse_reward if reward_type == "sparse" else {"mode": reward_type}
+    if reward_type == "robometer":
+        reward_config.update(model_id=variant.robometer_model_id, formula=ROBOMETER_REWARD_FORMULA)
+        if synthesis_fields is not None:
+            reward_config.update(synthesis_fields)
+    elif reward_type == "roborubric":
+        reward_config = roborubric_reward_config(
+            variant.roborubric_model_id, custom_rubric=custom_rubric, synthesis_fields=synthesis_fields
+        )
+    if native_target:
+        variant.reward_config = reward_config
 
     # The PPU's CUDA-compatible solver cannot initialize the orthogonal kernels.
     ppu_learner = native_target and ppu_runtime and jax.config.jax_platforms == "cuda,cpu"
@@ -280,7 +292,10 @@ def main_residual(variant):
             saved_reward = train_state.get("reward_config", sparse_reward)
             if saved_reward != reward_config:
                 # Report the first changed field without printing the entire prompt catalog.
-                fields = ("mode", "rubric_mode", "model_id", "method", "robocasa_env_name")
+                fields = (
+                    "mode", "synthesis", "formula", "block_discount",
+                    "rubric_mode", "model_id", "method", "robocasa_env_name",
+                )
                 summaries = []
                 for config in (saved_reward, reward_config):
                     summary = {key: config.get(key) for key in fields}

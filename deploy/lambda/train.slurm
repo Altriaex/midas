@@ -17,6 +17,11 @@ online_chunks=${12}
 eval_episodes=${13}
 warmup_steps=${14}
 rubric_path=${15}
+reward_synthesis=${16:-additive}
+case "$reward_synthesis" in
+    additive|shifted_pbrs) ;;
+    *) printf 'Choose --reward_synthesis additive or shifted_pbrs.\n' >&2; exit 2 ;;
+esac
 runtime=/share/ml/zhangguoxi/startlux
 job_dir=$root/jobs/${SLURM_JOB_ID:?}
 run_dir=$root/runs/$run_name
@@ -156,6 +161,9 @@ if [[ -n $rubric_path ]]; then
     cp -- "$rubric_path" "$archive"
     chmod u+w,a+r "$archive"
     command+=(--roborubric_rubric_path "$archive")
+fi
+if [[ $reward_synthesis != additive ]]; then
+    command+=(--reward_synthesis "$reward_synthesis")
 fi
 printf '%q ' "${command[@]}" > "$job_dir/command.sh"
 printf '\n' >> "$job_dir/command.sh"

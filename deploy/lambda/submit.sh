@@ -3,8 +3,7 @@ set -euo pipefail
 
 # Parse one native task, an explicit service, and exactly one run selector.
 source_repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-root=/share/ml/zhangguoxi/jev-learning/experiments/midas/phase15
-prefix=p15 rubric_path=
+reward_synthesis=additive rubric_path=
 runtime=/share/ml/zhangguoxi/startlux
 task= seed= reward_type= url= model= exp_name= resume_dir=
 workers=8 timeout=300 horizon_cap=0 online_chunks=100000 eval_episodes=50 warmup_steps=2000 time_limit=20:00:00
@@ -17,6 +16,7 @@ while (( $# )); do
         --robocasa_env_name) task=$2 ;;
         --seed) seed=$2 ;;
         --reward_type) reward_type=$2 ;;
+        --reward_synthesis) reward_synthesis=$2 ;;
         --roborubric_url) url=$2 ;;
         --roborubric_model_id) model=$2 ;;
         --roborubric_rubric_path)
@@ -26,8 +26,6 @@ while (( $# )); do
                 *.json|*.jsonl) ;;
                 *) printf 'Expected a .json or .jsonl rubric file.\n' >&2; exit 2 ;;
             esac
-            root=/share/ml/zhangguoxi/jev-learning/experiments/midas/phase16
-            prefix=p16
             ;;
         --roborubric_request_workers) workers=$2 ;;
         --roborubric_timeout_s) timeout=$2 ;;
@@ -42,6 +40,23 @@ while (( $# )); do
     esac
     shift 2
 done
+case "$reward_synthesis" in
+    additive|shifted_pbrs) ;;
+    *) printf 'Choose --reward_synthesis additive or shifted_pbrs.\n' >&2; exit 2 ;;
+esac
+
+# Select the run tree after parsing both synthesis and rubric options.
+if [[ $reward_synthesis != additive ]]; then
+    root=/share/ml/zhangguoxi/jev-learning/experiments/midas/phase17
+    prefix=p17
+elif [[ -n $rubric_path ]]; then
+    root=/share/ml/zhangguoxi/jev-learning/experiments/midas/phase16
+    prefix=p16
+else
+    root=/share/ml/zhangguoxi/jev-learning/experiments/midas/phase15
+    prefix=p15
+fi
+
 case "$task" in
     OpenStandMixerHead|TurnOnElectricKettle|PickPlaceToasterToCounter|OpenDrawer|PickPlaceCounterToCabinet) ;;
     *) printf 'Choose one of the five Atomic-Seen training tasks.\n' >&2; exit 2 ;;
@@ -136,7 +151,7 @@ if ! job_id=$(sbatch --parsable --account=research --partition=DGX,HGX --qos=lv0
     --chdir="$source_repo" --job-name="$job_name" --output="$root/jobs/slurm-%j.out" \
     "$source_repo/deploy/lambda/train.slurm" "$source_repo" "$root" "$mode" "$run_name" \
     "$task" "$seed" "$url" "$model" "$workers" "$timeout" "$horizon_cap" \
-    "$online_chunks" "$eval_episodes" "$warmup_steps" "$rubric_path"); then
+    "$online_chunks" "$eval_episodes" "$warmup_steps" "$rubric_path" "$reward_synthesis"); then
     if [[ $mode == new ]]; then
         if [[ -n $rubric_path ]]; then
             rm -f -- "$archive" "$run_dir/rubric_source.txt"

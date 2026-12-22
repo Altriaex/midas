@@ -8,6 +8,7 @@ from math import isfinite
 from urllib.parse import urlsplit
 
 from midas.utils.launch_util import parse_training_args
+from training.reward_synthesis import REWARD_SYNTHESIS_ADDITIVE, REWARD_SYNTHESIS_CHOICES
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -114,6 +115,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pi_05_config", default="")
     parser.add_argument("--pi_05_ckpt_dir", default="")
     parser.add_argument("--reward_type", default="sparse", choices=["sparse", "dense", "robometer", "roborubric"])
+    parser.add_argument(
+        "--reward_synthesis",
+        default=REWARD_SYNTHESIS_ADDITIVE,
+        choices=list(REWARD_SYNTHESIS_CHOICES),
+        help="Chunk reward synthesis mode for prefix reward models (default: %(default)s)",
+    )
     parser.add_argument("--robometer_url", help="Base HTTP URL for RoboMeter")
     parser.add_argument("--robometer_model_id", help="Expected model identifier returned by RoboMeter")
     parser.add_argument("--robometer_timeout_s", type=float, default=300.0,
@@ -290,6 +297,13 @@ def parse_args(argv: list[str] | None = None):
         "robocasa_use_right_view",
     ):
         variant[key] = bool(variant[key])
+
+    # Only prefix reward models supply the progress sequence for shaping.
+    if variant.reward_synthesis != REWARD_SYNTHESIS_ADDITIVE:
+        if variant.reward_type not in {"robometer", "roborubric"}:
+            parser.error("--reward_synthesis shifted_pbrs requires --reward_type robometer or roborubric")
+        if not isfinite(variant.discount) or not 0.0 < variant.discount <= 1.0:
+            parser.error("--reward_synthesis shifted_pbrs requires 0 < --discount <= 1")
     if variant.roborubric_rubric_path is not None:
         if variant.reward_type != "roborubric":
             parser.error("--roborubric_rubric_path requires --reward_type roborubric")
