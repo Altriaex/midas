@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Parse one native task, an explicit service, and exactly one run selector.
 source_repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-reward_synthesis=additive rubric_path=
+reward_synthesis=additive rubric_path= swanlab_mode=${SWANLAB_MODE:-offline}
 runtime=/share/ml/zhangguoxi/startlux
 task= seed= reward_type= url= model= exp_name= resume_dir=
 workers=8 timeout=300 horizon_cap=0 online_chunks=100000 eval_episodes=50 warmup_steps=2000 time_limit=20:00:00
@@ -36,6 +36,7 @@ while (( $# )); do
         --eval_episodes) eval_episodes=$2 ;;
         --bc_warmup_steps) warmup_steps=$2 ;;
         --time) time_limit=$2 ;;
+        --swanlab_mode) swanlab_mode=$2 ;;
         *) printf 'Unknown option: %s\n' "$1" >&2; exit 2 ;;
     esac
     shift 2
@@ -44,9 +45,16 @@ case "$reward_synthesis" in
     additive|shifted_pbrs) ;;
     *) printf 'Choose --reward_synthesis additive or shifted_pbrs.\n' >&2; exit 2 ;;
 esac
+case "$swanlab_mode" in
+    offline|cloud) ;;
+    *) printf 'Choose --swanlab_mode offline or cloud.\n' >&2; exit 2 ;;
+esac
 
 # Select the run tree after parsing both synthesis and rubric options.
-if [[ $reward_synthesis != additive ]]; then
+if [[ $reward_synthesis != additive && -n $rubric_path ]]; then
+    root=/share/ml/zhangguoxi/jev-learning/experiments/midas/p17r
+    prefix=p17r
+elif [[ $reward_synthesis != additive ]]; then
     root=/share/ml/zhangguoxi/jev-learning/experiments/midas/phase17
     prefix=p17
 elif [[ -n $rubric_path ]]; then
@@ -99,12 +107,17 @@ case "$account" in
     zhangguoxi|chenyiyang|liuxiaopeng1|chenpeixin) ;;
     *) printf 'Unrecognized Lambda project account: %s\n' "$account" >&2; exit 2 ;;
 esac
-if [[ -z ${SWANLAB_API_KEY:-} ]] && ! grep -qi 'api\.swanlab\.cn' "$HOME/.swanlab/.netrc"; then
-    printf 'Authenticate SwanLab online for the submitting account.\n' >&2
-    exit 2
+if [[ $swanlab_mode == cloud ]]; then
+    if [[ -z ${SWANLAB_API_KEY:-} ]] && ! grep -qi 'api\.swanlab\.cn' "$HOME/.swanlab/.netrc"; then
+        printf 'Authenticate SwanLab online for the submitting account.\n' >&2
+        exit 2
+    fi
+    [[ -r $runtime/experiments/midas-bc-paper/swanlab_api.py ]] || {
+        printf 'Missing or unreadable: %s\n' "$runtime/experiments/midas-bc-paper/swanlab_api.py" >&2
+        exit 2
+    }
 fi
 for path in "$runtime/experiments/midas-lambda-prep/experiments.env" \
-    "$runtime/experiments/midas-bc-paper/swanlab_api.py" \
     "$runtime/midas-runtime/openpi-cache" "$runtime/midas-runtime/python/bin/python" \
     "$runtime/models/robocasa_pi05/75000" "$runtime/midas/robocasa/robocasa/models/assets" \
     "$source_repo/openpi/src/openpi" "$source_repo/robocasa/robocasa"; do
@@ -151,7 +164,7 @@ if ! job_id=$(sbatch --parsable --account=research --partition=DGX,HGX --qos=lv0
     --chdir="$source_repo" --job-name="$job_name" --output="$root/jobs/slurm-%j.out" \
     "$source_repo/deploy/lambda/train.slurm" "$source_repo" "$root" "$mode" "$run_name" \
     "$task" "$seed" "$url" "$model" "$workers" "$timeout" "$horizon_cap" \
-    "$online_chunks" "$eval_episodes" "$warmup_steps" "$rubric_path" "$reward_synthesis"); then
+    "$online_chunks" "$eval_episodes" "$warmup_steps" "$rubric_path" "$reward_synthesis" "$swanlab_mode"); then
     if [[ $mode == new ]]; then
         if [[ -n $rubric_path ]]; then
             rm -f -- "$archive" "$run_dir/rubric_source.txt"

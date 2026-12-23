@@ -59,6 +59,7 @@ shift
 
 if [[ $mode == rl ]]; then
     set -- env "MIDAS_SWANLAB_PROJECT=${MIDAS_SWANLAB_PROJECT:-midas-robocasa}" \
+        "SWANLAB_MODE=${SWANLAB_MODE:-offline}" \
         python -u -m training.launch_train_sim --resize_image 100 "$@"
 fi
 

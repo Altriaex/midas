@@ -33,7 +33,7 @@ from gym.spaces import Dict, Box
 
 from midas.data import ReplayBuffer
 from openpi.shared import download
-from openpi.shared.swanlab_logger import SwanLabLogger
+from training.swanlab_logger import SwanLabLogger, resolve_swanlab_mode
 from midas.utils.wandb_logger import WandBLogger, create_exp_name
 from midas.utils.resume import resolve_resume, sweep_orphan_deltas
 from midas.utils.reproducibility import (
@@ -588,11 +588,12 @@ def main_residual(variant):
     if swanlab_run_id and not swanlab_project:
         raise ValueError("Set MIDAS_SWANLAB_PROJECT to resume an online SwanLab run")
     if swanlab_project:
-        if resume_info and not swanlab_run_id:
+        swanlab_mode = resolve_swanlab_mode()
+        if swanlab_mode == "cloud" and resume_info and not swanlab_run_id:
             raise ValueError("Resuming online training requires the checkpoint's SwanLab run ID")
         wandb_logger = SwanLabLogger(
             swanlab_project, os.environ.get("MIDAS_SWANLAB_WORKSPACE"), expname, variant,
-            pathlib.Path(outputdir) / "swanlab", run_id=swanlab_run_id,
+            pathlib.Path(outputdir) / "swanlab", run_id=swanlab_run_id, mode=swanlab_mode,
         )
     else:
         # WandB setup

@@ -18,9 +18,14 @@ eval_episodes=${13}
 warmup_steps=${14}
 rubric_path=${15}
 reward_synthesis=${16:-additive}
+swanlab_mode=${17:-offline}
 case "$reward_synthesis" in
     additive|shifted_pbrs) ;;
     *) printf 'Choose --reward_synthesis additive or shifted_pbrs.\n' >&2; exit 2 ;;
+esac
+case "$swanlab_mode" in
+    offline|cloud) ;;
+    *) printf 'Choose --swanlab_mode offline or cloud.\n' >&2; exit 2 ;;
 esac
 runtime=/share/ml/zhangguoxi/startlux
 job_dir=$root/jobs/${SLURM_JOB_ID:?}
@@ -81,7 +86,7 @@ unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy __EGL_VE
 unset MIDAS_ROBOCASA_EGL_DEVICES
 export MIDAS_REPO_DIR="$source_copy" MIDAS_EXP_DIR="$root/runs"
 export PYTHONPATH="$MIDAS_REPO_DIR/robocasa:$MIDAS_REPO_DIR/openpi/src:$MIDAS_REPO_DIR/openpi/packages/openpi-client/src:$MIDAS_REPO_DIR:$runtime/midas-runtime/swanlab-0.7.20"
-export MIDAS_SWANLAB_PROJECT=midas-robocasa SWANLAB_MODE=cloud
+export MIDAS_SWANLAB_PROJECT=midas-robocasa SWANLAB_MODE="$swanlab_mode"
 export MIDAS_SWANLAB_API_IP="${MIDAS_SWANLAB_API_IP:-221.204.163.72}"
 export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl MIDAS_ROBOCASA_CAMERA_MODE=on_query MUJOCO_EGL_DEVICE_ID=0
 export JAX_PLATFORMS=cuda XLA_FLAGS=--xla_gpu_enable_triton_gemm=false
@@ -129,8 +134,13 @@ if (( horizon_cap == 7 )); then
     record_args=(--roborubric_record_dir "$job_dir/reward")
 fi
 cd "$MIDAS_REPO_DIR"
+if [[ $swanlab_mode == cloud ]]; then
+    python_entry=("$MIDAS_PYTHON_BIN" -u "$transport" training.launch_train_sim)
+else
+    python_entry=("$MIDAS_PYTHON_BIN" -u -m training.launch_train_sim)
+fi
 command=(
-    "$MIDAS_PYTHON_BIN" -u "$transport" training.launch_train_sim
+    "${python_entry[@]}"
     --env robocasa --robocasa_native_target
     --pi_05_ckpt_dir "$checkpoint" --robocasa_env_name "$task" --robocasa_split target
     --robocasa_horizon_scale 1.5 --robocasa_horizon_cap "$horizon_cap" --robocasa_use_right_view 1
