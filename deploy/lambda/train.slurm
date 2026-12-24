@@ -19,6 +19,7 @@ warmup_steps=${14}
 rubric_path=${15}
 reward_synthesis=${16:-additive}
 swanlab_mode=${17:-offline}
+shaping_alpha=${18:-1}
 case "$reward_synthesis" in
     additive|shifted_pbrs) ;;
     *) printf 'Choose --reward_synthesis additive or shifted_pbrs.\n' >&2; exit 2 ;;
@@ -27,6 +28,10 @@ case "$swanlab_mode" in
     offline|cloud) ;;
     *) printf 'Choose --swanlab_mode offline or cloud.\n' >&2; exit 2 ;;
 esac
+if [[ ! $shaping_alpha =~ ^[0-9]+(\.[0-9]+)?$ || ! $shaping_alpha =~ [1-9] ]]; then
+    printf 'Set a positive finite --reward_shaping_alpha.\n' >&2
+    exit 2
+fi
 runtime=/share/ml/zhangguoxi/startlux
 job_dir=$root/jobs/${SLURM_JOB_ID:?}
 run_dir=$root/runs/$run_name
@@ -174,6 +179,9 @@ if [[ -n $rubric_path ]]; then
 fi
 if [[ $reward_synthesis != additive ]]; then
     command+=(--reward_synthesis "$reward_synthesis")
+    if awk -v a="$shaping_alpha" 'BEGIN { exit !(a + 0 != 1) }'; then
+        command+=(--reward_shaping_alpha "$shaping_alpha")
+    fi
 fi
 printf '%q ' "${command[@]}" > "$job_dir/command.sh"
 printf '\n' >> "$job_dir/command.sh"

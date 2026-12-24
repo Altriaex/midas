@@ -10,23 +10,38 @@ REWARD_SYNTHESIS_SHIFTED_PBRS = "shifted_pbrs"
 REWARD_SYNTHESIS_CHOICES = (REWARD_SYNTHESIS_ADDITIVE, REWARD_SYNTHESIS_SHIFTED_PBRS)
 ADDITIVE_REWARD_FORMULA = "r_env + p_k"
 SHIFTED_PBRS_REWARD_FORMULA = "-m_k + ((1 - p_{k-1}) - g * m_k * (1 - p_k))"
+SHIFTED_PBRS_SCALED_REWARD_FORMULA = "-m_k + alpha * ((1 - p_{k-1}) - g * m_k * (1 - p_k))"
 SHIFTED_PBRS_ALPHA = 1.0
 SHIFTED_PBRS_INITIAL_PROGRESS = 0.0
 SHIFTED_PBRS_ABSORBING_POTENTIAL = 0.0
 SHIFTED_PBRS_TIMEOUT_MASK = 1.0
 
 
-def shifted_pbrs_reward_config_fields(discount: float, query_freq: int) -> dict:
-    """Record the shaping contract for a valid step discount and execution horizon."""
+def _validate_shaping_alpha(shaping_alpha: float) -> float:
+    if type(shaping_alpha) not in (int, float) or not isfinite(shaping_alpha) or shaping_alpha <= 0.0:
+        raise ValueError("shaping_alpha must be finite and > 0")
+    return float(shaping_alpha)
+
+
+def shifted_pbrs_reward_config_fields(
+    discount: float, query_freq: int, shaping_alpha: float = SHIFTED_PBRS_ALPHA
+) -> dict:
+    """Record the shaping contract for a valid step discount, horizon and potential scale."""
     if type(discount) not in (int, float) or not 0.0 < discount <= 1.0 or not isfinite(discount):
         raise ValueError("discount must be finite and in (0, 1]")
     if type(query_freq) is not int or query_freq < 1:
         raise ValueError("query_freq must be a positive integer")
+    alpha = _validate_shaping_alpha(shaping_alpha)
+    formula = (
+        SHIFTED_PBRS_REWARD_FORMULA
+        if alpha == SHIFTED_PBRS_ALPHA
+        else SHIFTED_PBRS_SCALED_REWARD_FORMULA
+    )
 
     return {
-        "formula": SHIFTED_PBRS_REWARD_FORMULA,
+        "formula": formula,
         "synthesis": REWARD_SYNTHESIS_SHIFTED_PBRS,
-        "shaping_alpha": SHIFTED_PBRS_ALPHA,
+        "shaping_alpha": alpha,
         "discount": float(discount),
         "query_freq": query_freq,
         "block_discount": float(discount ** query_freq),
@@ -37,7 +52,13 @@ def shifted_pbrs_reward_config_fields(discount: float, query_freq: int) -> dict:
 
 
 def synthesize_chunk_rewards(
-    base_rewards, masks, progress, *, synthesis=REWARD_SYNTHESIS_ADDITIVE, block_discount=None
+    base_rewards,
+    masks,
+    progress,
+    *,
+    synthesis=REWARD_SYNTHESIS_ADDITIVE,
+    block_discount=None,
+    shaping_alpha=SHIFTED_PBRS_ALPHA,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return rewards, previous progress and shaping for one nonempty, aligned trajectory."""
     # Validate all three [block] vectors before combining scores with environment rewards.
@@ -74,7 +95,8 @@ def synthesize_chunk_rewards(
             raise ValueError("Only the final block can have a zero mask")
         if not np.array_equal(base_rewards, -masks):
             raise ValueError("shifted_pbrs requires base_rewards == -masks")
-        shaping_rewards = (1.0 - prev_progress) - float(block_discount) * masks * (1.0 - progress)
+        alpha = _validate_shaping_alpha(shaping_alpha)
+        shaping_rewards = alpha * ((1.0 - prev_progress) - float(block_discount) * masks * (1.0 - progress))
 
     rewards = base_rewards + shaping_rewards
     return rewards, prev_progress, shaping_rewards

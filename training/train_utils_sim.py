@@ -45,7 +45,11 @@ from midas.utils.snapshots import (
     write_json_manifest,
 )
 from flax.core import frozen_dict
-from training.reward_synthesis import REWARD_SYNTHESIS_ADDITIVE, synthesize_chunk_rewards
+from training.reward_synthesis import (
+    REWARD_SYNTHESIS_ADDITIVE,
+    SHIFTED_PBRS_ALPHA,
+    synthesize_chunk_rewards,
+)
 
 
 def _zero_pad_actions(actions, env_action_dim):
@@ -625,6 +629,7 @@ def trajwise_alternating_training_loop_residual(
 
                 # Combine [block] scores only after validating the entire batch.
                 reward_synthesis = variant.get("reward_synthesis", REWARD_SYNTHESIS_ADDITIVE)
+                shaping_alpha = variant.get("reward_shaping_alpha", SHIFTED_PBRS_ALPHA)
                 block_discount = variant.discount ** variant.query_freq
                 for scores, traj in zip(scored_trajectories, trajectories, strict=True):
                     progress = np.asarray([score["progress"] for score in scores])
@@ -635,6 +640,7 @@ def trajwise_alternating_training_loop_residual(
                         progress,
                         synthesis=reward_synthesis,
                         block_discount=block_discount,
+                        shaping_alpha=shaping_alpha,
                     )
                     traj["rewards"] = synthesized_rewards
                     for block, score in enumerate(scores):

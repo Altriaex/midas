@@ -8,7 +8,11 @@ from math import isfinite
 from urllib.parse import urlsplit
 
 from midas.utils.launch_util import parse_training_args
-from training.reward_synthesis import REWARD_SYNTHESIS_ADDITIVE, REWARD_SYNTHESIS_CHOICES
+from training.reward_synthesis import (
+    REWARD_SYNTHESIS_ADDITIVE,
+    REWARD_SYNTHESIS_CHOICES,
+    SHIFTED_PBRS_ALPHA,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -120,6 +124,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=REWARD_SYNTHESIS_ADDITIVE,
         choices=list(REWARD_SYNTHESIS_CHOICES),
         help="Chunk reward synthesis mode for prefix reward models (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--reward_shaping_alpha",
+        type=float,
+        default=SHIFTED_PBRS_ALPHA,
+        help="Potential scaling factor alpha for --reward_synthesis shifted_pbrs (default: %(default)s)",
     )
     parser.add_argument("--robometer_url", help="Base HTTP URL for RoboMeter")
     parser.add_argument("--robometer_model_id", help="Expected model identifier returned by RoboMeter")
@@ -299,11 +309,15 @@ def parse_args(argv: list[str] | None = None):
         variant[key] = bool(variant[key])
 
     # Only prefix reward models supply the progress sequence for shaping.
+    if not isfinite(variant.reward_shaping_alpha) or variant.reward_shaping_alpha <= 0.0:
+        parser.error("--reward_shaping_alpha must be finite and > 0")
     if variant.reward_synthesis != REWARD_SYNTHESIS_ADDITIVE:
         if variant.reward_type not in {"robometer", "roborubric"}:
             parser.error("--reward_synthesis shifted_pbrs requires --reward_type robometer or roborubric")
         if not isfinite(variant.discount) or not 0.0 < variant.discount <= 1.0:
             parser.error("--reward_synthesis shifted_pbrs requires 0 < --discount <= 1")
+    elif variant.reward_shaping_alpha != SHIFTED_PBRS_ALPHA:
+        parser.error("--reward_shaping_alpha requires --reward_synthesis shifted_pbrs")
     if variant.roborubric_rubric_path is not None:
         if variant.reward_type != "roborubric":
             parser.error("--roborubric_rubric_path requires --reward_type roborubric")

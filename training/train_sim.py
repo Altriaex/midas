@@ -53,6 +53,7 @@ from training.evaluation.robocasa_official_policy import (
 from training.reward_synthesis import (
     REWARD_SYNTHESIS_ADDITIVE,
     REWARD_SYNTHESIS_SHIFTED_PBRS,
+    SHIFTED_PBRS_ALPHA,
     shifted_pbrs_reward_config_fields,
 )
 from training.robometer_client import ROBOMETER_REWARD_FORMULA, RoboMeterClient
@@ -217,7 +218,11 @@ def main_residual(variant):
     # Normalize the full reward contract before selecting a replay snapshot.
     synthesis_fields = None
     if variant.get("reward_synthesis", REWARD_SYNTHESIS_ADDITIVE) == REWARD_SYNTHESIS_SHIFTED_PBRS:
-        synthesis_fields = shifted_pbrs_reward_config_fields(variant.discount, variant.query_freq)
+        synthesis_fields = shifted_pbrs_reward_config_fields(
+            variant.discount,
+            variant.query_freq,
+            shaping_alpha=variant.get("reward_shaping_alpha", SHIFTED_PBRS_ALPHA),
+        )
     sparse_reward = {"mode": "sparse", "formula": "r_env"}
     reward_type = variant.get("reward_type", "sparse")
     reward_config = sparse_reward if reward_type == "sparse" else {"mode": reward_type}
@@ -293,7 +298,7 @@ def main_residual(variant):
             if saved_reward != reward_config:
                 # Report the first changed field without printing the entire prompt catalog.
                 fields = (
-                    "mode", "synthesis", "formula", "block_discount",
+                    "mode", "synthesis", "shaping_alpha", "formula", "block_discount",
                     "rubric_mode", "model_id", "method", "robocasa_env_name",
                 )
                 summaries = []

@@ -188,14 +188,17 @@ their original training commands and snapshot fields.
 
 For RoboRubric and RoboMeter, `additive` adds raw progress \(p_k\) to the
 environment reward. Select `--reward_synthesis shifted_pbrs` to use
-\(r_k=-m_k+(1-p_{k-1})-g m_k(1-p_k)\), with \(g=\text{discount}^{\text{query\_freq}}\)
-and a fixed coefficient of one. This adds no tunable parameters. Each trajectory
+\(r_k=-m_k+\alpha((1-p_{k-1})-g m_k(1-p_k))\), with
+\(g=\text{discount}^{\text{query\_freq}}\) and `--reward_shaping_alpha` defaulting
+to `1.0`. Each trajectory
 starts at \(p_0=0\) without a separate reset-frame request. Only true success
 sets the bootstrap mask \(m_k\) to zero. A timeout keeps the mask at one and
 uses the final progress score.
 
-On Lambda, either rubric format uses `phase17` and the `p17` job prefix for
-shifted PBRS. Use the OpenDrawer `args` above and a fresh name. Run the
+On Lambda, default shifted PBRS (`--reward_shaping_alpha 1`) uses `phase17`
+(`p17`) for five-grade runs and `p17r` for custom rubrics; non-unit
+`--reward_shaping_alpha` isolates into `p17a` (`p17ar` with a custom rubric).
+Use the OpenDrawer `args` above and a fresh name. Run the
 resume command only after the original job exits.
 
 ```bash
@@ -207,7 +210,7 @@ bash deploy/lambda/submit.sh "${args[@]}" --reward_synthesis shifted_pbrs --resu
 
 For a custom rubric, add `--roborubric_rubric_path` with the source file on
 first submission and the archived file under `$root/runs/$name` on resume.
-Keep `--reward_synthesis`, `--discount` and the execution horizon unchanged.
+Keep `--reward_synthesis`, `--reward_shaping_alpha`, `--discount` and the execution horizon unchanged.
 Lambda sets the discount to 0.999 and executes five steps per chunk.
 Snapshots with different synthesis modes or shifted PBRS discounts or
 horizons cannot share replay.

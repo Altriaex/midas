@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Parse one native task, an explicit service, and exactly one run selector.
 source_repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-reward_synthesis=additive rubric_path= swanlab_mode=${SWANLAB_MODE:-offline}
+reward_synthesis=additive shaping_alpha=1 rubric_path= swanlab_mode=${SWANLAB_MODE:-offline}
 runtime=/share/ml/zhangguoxi/startlux
 task= seed= reward_type= url= model= exp_name= resume_dir=
 workers=8 timeout=300 horizon_cap=0 online_chunks=100000 eval_episodes=50 warmup_steps=2000 time_limit=20:00:00
@@ -17,6 +17,7 @@ while (( $# )); do
         --seed) seed=$2 ;;
         --reward_type) reward_type=$2 ;;
         --reward_synthesis) reward_synthesis=$2 ;;
+        --reward_shaping_alpha) shaping_alpha=$2 ;;
         --roborubric_url) url=$2 ;;
         --roborubric_model_id) model=$2 ;;
         --roborubric_rubric_path)
@@ -49,9 +50,27 @@ case "$swanlab_mode" in
     offline|cloud) ;;
     *) printf 'Choose --swanlab_mode offline or cloud.\n' >&2; exit 2 ;;
 esac
+if [[ ! $shaping_alpha =~ ^[0-9]+(\.[0-9]+)?$ || ! $shaping_alpha =~ [1-9] ]]; then
+    printf 'Set a positive finite --reward_shaping_alpha.\n' >&2
+    exit 2
+fi
+alpha_is_unit=0
+if awk -v a="$shaping_alpha" 'BEGIN { exit !(a + 0 == 1) }'; then
+    alpha_is_unit=1
+fi
+if [[ $reward_synthesis == additive && $alpha_is_unit -eq 0 ]]; then
+    printf '--reward_shaping_alpha requires --reward_synthesis shifted_pbrs.\n' >&2
+    exit 2
+fi
 
-# Select the run tree after parsing both synthesis and rubric options.
-if [[ $reward_synthesis != additive && -n $rubric_path ]]; then
+# Select the run tree after parsing synthesis, alpha and rubric options.
+if [[ $reward_synthesis != additive && $alpha_is_unit -eq 0 && -n $rubric_path ]]; then
+    root=/share/ml/zhangguoxi/jev-learning/experiments/midas/p17ar
+    prefix=p17ar
+elif [[ $reward_synthesis != additive && $alpha_is_unit -eq 0 ]]; then
+    root=/share/ml/zhangguoxi/jev-learning/experiments/midas/p17a
+    prefix=p17a
+elif [[ $reward_synthesis != additive && -n $rubric_path ]]; then
     root=/share/ml/zhangguoxi/jev-learning/experiments/midas/p17r
     prefix=p17r
 elif [[ $reward_synthesis != additive ]]; then
@@ -164,7 +183,7 @@ if ! job_id=$(sbatch --parsable --account=research --partition=DGX,HGX --qos=lv0
     --chdir="$source_repo" --job-name="$job_name" --output="$root/jobs/slurm-%j.out" \
     "$source_repo/deploy/lambda/train.slurm" "$source_repo" "$root" "$mode" "$run_name" \
     "$task" "$seed" "$url" "$model" "$workers" "$timeout" "$horizon_cap" \
-    "$online_chunks" "$eval_episodes" "$warmup_steps" "$rubric_path" "$reward_synthesis" "$swanlab_mode"); then
+    "$online_chunks" "$eval_episodes" "$warmup_steps" "$rubric_path" "$reward_synthesis" "$swanlab_mode" "$shaping_alpha"); then
     if [[ $mode == new ]]; then
         if [[ -n $rubric_path ]]; then
             rm -f -- "$archive" "$run_dir/rubric_source.txt"
