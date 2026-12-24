@@ -85,8 +85,8 @@ else
 fi
 
 case "$task" in
-    OpenStandMixerHead|TurnOnElectricKettle|PickPlaceToasterToCounter|OpenDrawer|PickPlaceCounterToCabinet) ;;
-    *) printf 'Choose one of the five Atomic-Seen training tasks.\n' >&2; exit 2 ;;
+    OpenStandMixerHead|TurnOnElectricKettle|PickPlaceToasterToCounter|OpenDrawer|PickPlaceCounterToCabinet|CoffeeSetupMug) ;;
+    *) printf 'Choose a supported Atomic-Seen training task.\n' >&2; exit 2 ;;
 esac
 if [[ ! $seed =~ ^[0-4]$ || $reward_type != roborubric ||
       ! $url =~ ^http://([a-zA-Z0-9.-]+|\[[a-fA-F0-9:]+\])(:[0-9]+)?/?$ ||
