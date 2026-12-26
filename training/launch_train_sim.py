@@ -11,6 +11,8 @@ from midas.utils.launch_util import parse_training_args
 from training.reward_synthesis import (
     REWARD_SYNTHESIS_ADDITIVE,
     REWARD_SYNTHESIS_CHOICES,
+    REWARD_SYNTHESIS_PROGRESS_ONLY,
+    REWARD_SYNTHESIS_SHIFTED_PBRS,
     SHIFTED_PBRS_ALPHA,
 )
 
@@ -174,7 +176,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser.add_argument("--bc_reg_coeff", default=0.0, type=float)
     parser.add_argument("--bc_on_success_only", default=0, type=int)
-    parser.add_argument("--success_buffer_ratio", default=0.0, type=float)
+    parser.add_argument("--success_buffer_ratio", type=float)
     parser.add_argument("--success_buffer_min_size", default=100, type=int)
     parser.add_argument("--bc_warmup_steps", default=0, type=int)
     parser.add_argument("--bc_warmup_num_critic_updates", default=10, type=int)
@@ -313,11 +315,23 @@ def parse_args(argv: list[str] | None = None):
         parser.error("--reward_shaping_alpha must be finite and > 0")
     if variant.reward_synthesis != REWARD_SYNTHESIS_ADDITIVE:
         if variant.reward_type not in {"robometer", "roborubric"}:
-            parser.error("--reward_synthesis shifted_pbrs requires --reward_type robometer or roborubric")
+            parser.error(f"--reward_synthesis {variant.reward_synthesis} requires --reward_type robometer or roborubric")
+    if variant.reward_synthesis == REWARD_SYNTHESIS_SHIFTED_PBRS:
         if not isfinite(variant.discount) or not 0.0 < variant.discount <= 1.0:
             parser.error("--reward_synthesis shifted_pbrs requires 0 < --discount <= 1")
     elif variant.reward_shaping_alpha != SHIFTED_PBRS_ALPHA:
         parser.error("--reward_shaping_alpha requires --reward_synthesis shifted_pbrs")
+
+    # Require explicit opt-out of success replay only for model-only training.
+    if variant.reward_synthesis == REWARD_SYNTHESIS_PROGRESS_ONLY:
+        ratio = variant.success_buffer_ratio
+        if ratio is None or not isfinite(ratio) or ratio != 0.0:
+            parser.error("--reward_synthesis progress_only requires --success_buffer_ratio 0")
+        if variant.bc_reg_coeff > 0.0 and variant.bc_on_success_only:
+            parser.error("--reward_synthesis progress_only forbids --bc_on_success_only 1 when --bc_reg_coeff > 0")
+    elif variant.success_buffer_ratio is None:
+        variant.success_buffer_ratio = 0.0
+
     if variant.roborubric_rubric_path is not None:
         if variant.reward_type != "roborubric":
             parser.error("--roborubric_rubric_path requires --reward_type roborubric")

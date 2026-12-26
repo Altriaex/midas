@@ -7,7 +7,13 @@ import numpy as np
 
 REWARD_SYNTHESIS_ADDITIVE = "additive"
 REWARD_SYNTHESIS_SHIFTED_PBRS = "shifted_pbrs"
-REWARD_SYNTHESIS_CHOICES = (REWARD_SYNTHESIS_ADDITIVE, REWARD_SYNTHESIS_SHIFTED_PBRS)
+REWARD_SYNTHESIS_PROGRESS_ONLY = "progress_only"
+REWARD_SYNTHESIS_CHOICES = (
+    REWARD_SYNTHESIS_ADDITIVE,
+    REWARD_SYNTHESIS_SHIFTED_PBRS,
+    REWARD_SYNTHESIS_PROGRESS_ONLY,
+)
+PROGRESS_ONLY_REWARD_FORMULA = "p_k - 1"
 ADDITIVE_REWARD_FORMULA = "r_env + p_k"
 SHIFTED_PBRS_REWARD_FORMULA = "-m_k + ((1 - p_{k-1}) - g * m_k * (1 - p_k))"
 SHIFTED_PBRS_SCALED_REWARD_FORMULA = "-m_k + alpha * ((1 - p_{k-1}) - g * m_k * (1 - p_k))"
@@ -15,6 +21,24 @@ SHIFTED_PBRS_ALPHA = 1.0
 SHIFTED_PBRS_INITIAL_PROGRESS = 0.0
 SHIFTED_PBRS_ABSORBING_POTENTIAL = 0.0
 SHIFTED_PBRS_TIMEOUT_MASK = 1.0
+
+
+def uses_simulator_termination(synthesis: str) -> bool:
+    """Return whether simulator success ends training episodes for a known mode."""
+    if synthesis not in REWARD_SYNTHESIS_CHOICES:
+        raise ValueError(f"Unknown reward synthesis mode: {synthesis}")
+    return synthesis != REWARD_SYNTHESIS_PROGRESS_ONLY
+
+
+def progress_only_reward_config_fields() -> dict:
+    """Record the model-only reward and sampling contract for replay compatibility."""
+    return {
+        "formula": PROGRESS_ONLY_REWARD_FORMULA,
+        "synthesis": REWARD_SYNTHESIS_PROGRESS_ONLY,
+        "early_terminate_on_success": False,
+        "mask_mode": "always_one",
+        "success_buffer_allowed": False,
+    }
 
 
 def _validate_shaping_alpha(shaping_alpha: float) -> float:
@@ -81,9 +105,15 @@ def synthesize_chunk_rewards(
     prev_progress[0] = SHIFTED_PBRS_INITIAL_PROGRESS
     prev_progress[1:] = progress[:-1]
 
-    # Only true success removes the next potential from the [block] shaping terms.
+    # Compute [block] shaping terms using the selected reward contract.
     if synthesis == REWARD_SYNTHESIS_ADDITIVE:
         shaping_rewards = progress.copy()
+    elif synthesis == REWARD_SYNTHESIS_PROGRESS_ONLY:
+        if not np.all(masks == 1.0):
+            raise ValueError("progress_only requires all masks == 1")
+        if not np.all(base_rewards == 0.0):
+            raise ValueError("progress_only requires base_rewards == 0")
+        shaping_rewards = progress - 1.0
     else:
         if (
             type(block_discount) not in (int, float)

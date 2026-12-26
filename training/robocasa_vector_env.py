@@ -24,9 +24,10 @@ class _CameraStep(NamedTuple):
 
 
 class _WorkerRNG(gymnasium.Wrapper):
-    def __init__(self, env, profile_cameras=False):
+    def __init__(self, env, profile_cameras=False, terminate_on_success=True):
         super().__init__(env)
         self.profile_cameras = profile_cameras
+        self.terminate_on_success = terminate_on_success
         self.control_step_rgb_bytes = 0
 
     @property
@@ -58,7 +59,7 @@ class _WorkerRNG(gymnasium.Wrapper):
 
         if self.profile_cameras:
             obs, _, done, truncated, info = result
-            terminal = done or truncated or info.get("success", False)
+            terminal = done or truncated or (self.terminate_on_success and info.get("success", False))
             if terminal and not render_cameras:
                 self.unwrapped.capture_terminal_camera_images(obs)
             image_keys = [name for name in obs if name.startswith("video.")]
@@ -114,17 +115,17 @@ def make_robocasa_env(env_name, env_kwargs, reset_kwargs, *, seed, track_control
     )
 
 
-def _make_worker(make_env, seed, egl_device_id, profile_cameras):
+def _make_worker(make_env, seed, egl_device_id, profile_cameras, terminate_on_success=True):
     if egl_device_id is not None:
         os.environ["MUJOCO_EGL_DEVICE_ID"] = egl_device_id
     seed_process(seed)
     env = make_env(seed=seed, track_control_camera_renders=profile_cameras)
     if egl_device_id is not None:
         print(f"[RoboCasa EGL worker] seed={seed} pid={os.getpid()} egl_device={egl_device_id}", flush=True)
-    return _WorkerRNG(env, profile_cameras=profile_cameras)
+    return _WorkerRNG(env, profile_cameras=profile_cameras, terminate_on_success=terminate_on_success)
 
 
-def make_robocasa_vector_env(make_env, seed, num_envs):
+def make_robocasa_vector_env(make_env, seed, num_envs, terminate_on_success=True):
     """Create synchronous workers with one training seed per worker."""
     configured_devices = os.environ.get("MIDAS_ROBOCASA_EGL_DEVICES")
     egl_devices = [None]
@@ -142,6 +143,7 @@ def make_robocasa_vector_env(make_env, seed, num_envs):
             seed + index,
             egl_device_id=egl_devices[index % len(egl_devices)],
             profile_cameras=camera_mode is not None,
+            terminate_on_success=terminate_on_success,
         )
         for index in range(num_envs)
     ]

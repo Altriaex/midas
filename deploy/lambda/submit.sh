@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Parse one native task, an explicit service, and exactly one run selector.
 source_repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-reward_synthesis=additive shaping_alpha=1 rubric_path= swanlab_mode=${SWANLAB_MODE:-offline}
+reward_synthesis=additive shaping_alpha=1 success_buffer_ratio=0.20 rubric_path= swanlab_mode=${SWANLAB_MODE:-offline}
 runtime=/share/ml/zhangguoxi/startlux
 task= seed= reward_type= url= model= exp_name= resume_dir=
 workers=8 timeout=300 horizon_cap=0 online_chunks=100000 eval_episodes=50 warmup_steps=2000 time_limit=20:00:00
@@ -18,6 +18,7 @@ while (( $# )); do
         --reward_type) reward_type=$2 ;;
         --reward_synthesis) reward_synthesis=$2 ;;
         --reward_shaping_alpha) shaping_alpha=$2 ;;
+        --success_buffer_ratio) success_buffer_ratio=$2 ;;
         --roborubric_url) url=$2 ;;
         --roborubric_model_id) model=$2 ;;
         --roborubric_rubric_path)
@@ -43,8 +44,8 @@ while (( $# )); do
     shift 2
 done
 case "$reward_synthesis" in
-    additive|shifted_pbrs) ;;
-    *) printf 'Choose --reward_synthesis additive or shifted_pbrs.\n' >&2; exit 2 ;;
+    additive|shifted_pbrs|progress_only) ;;
+    *) printf 'Choose --reward_synthesis additive, shifted_pbrs or progress_only.\n' >&2; exit 2 ;;
 esac
 case "$swanlab_mode" in
     offline|cloud) ;;
@@ -54,26 +55,42 @@ if [[ ! $shaping_alpha =~ ^[0-9]+(\.[0-9]+)?$ || ! $shaping_alpha =~ [1-9] ]]; t
     printf 'Set a positive finite --reward_shaping_alpha.\n' >&2
     exit 2
 fi
+# Accept decimal ratios in [0, 1] without rounding tiny nonzero values to zero.
+if [[ ! $success_buffer_ratio =~ ^(0+(\.[0-9]+)?|0*1(\.0+)?)$ ]]; then
+    printf 'Set --success_buffer_ratio to a decimal in [0, 1].\n' >&2
+    exit 2
+fi
+if [[ $reward_synthesis == progress_only && $success_buffer_ratio =~ [1-9] ]]; then
+    printf -- '--reward_synthesis progress_only requires --success_buffer_ratio 0.\n' >&2
+    exit 2
+fi
+
 alpha_is_unit=0
 if awk -v a="$shaping_alpha" 'BEGIN { exit !(a + 0 == 1) }'; then
     alpha_is_unit=1
 fi
-if [[ $reward_synthesis == additive && $alpha_is_unit -eq 0 ]]; then
-    printf '--reward_shaping_alpha requires --reward_synthesis shifted_pbrs.\n' >&2
+if [[ $reward_synthesis != shifted_pbrs && $alpha_is_unit -eq 0 ]]; then
+    printf -- '--reward_shaping_alpha requires --reward_synthesis shifted_pbrs.\n' >&2
     exit 2
 fi
 
 # Select the run tree after parsing synthesis, alpha and rubric options.
-if [[ $reward_synthesis != additive && $alpha_is_unit -eq 0 && -n $rubric_path ]]; then
+if [[ $reward_synthesis == progress_only && -n $rubric_path ]]; then
+    root=/share/ml/zhangguoxi/jev-learning/experiments/midas/p18r
+    prefix=p18r
+elif [[ $reward_synthesis == progress_only ]]; then
+    root=/share/ml/zhangguoxi/jev-learning/experiments/midas/p18
+    prefix=p18
+elif [[ $reward_synthesis == shifted_pbrs && $alpha_is_unit -eq 0 && -n $rubric_path ]]; then
     root=/share/ml/zhangguoxi/jev-learning/experiments/midas/p17ar
     prefix=p17ar
-elif [[ $reward_synthesis != additive && $alpha_is_unit -eq 0 ]]; then
+elif [[ $reward_synthesis == shifted_pbrs && $alpha_is_unit -eq 0 ]]; then
     root=/share/ml/zhangguoxi/jev-learning/experiments/midas/p17a
     prefix=p17a
-elif [[ $reward_synthesis != additive && -n $rubric_path ]]; then
+elif [[ $reward_synthesis == shifted_pbrs && -n $rubric_path ]]; then
     root=/share/ml/zhangguoxi/jev-learning/experiments/midas/p17r
     prefix=p17r
-elif [[ $reward_synthesis != additive ]]; then
+elif [[ $reward_synthesis == shifted_pbrs ]]; then
     root=/share/ml/zhangguoxi/jev-learning/experiments/midas/phase17
     prefix=p17
 elif [[ -n $rubric_path ]]; then
@@ -176,14 +193,15 @@ elif ! compgen -G "$run_dir/train_state/*.json" >/dev/null; then
     exit 2
 fi
 
-# Request the same single-GPU allocation for both reward modes.
+# Request the same single-GPU allocation for all reward modes.
 if ! job_id=$(sbatch --parsable --account=research --partition=DGX,HGX --qos=lv0b \
     --nodes=1 --ntasks=1 --gres=gpu:1 --cpus-per-task=16 --mem=100G --time="$time_limit" \
     --exclude=hgx-hyperplane01,hgx-hyperplane07,dgx-hyperplane13 --open-mode=append --export=ALL \
     --chdir="$source_repo" --job-name="$job_name" --output="$root/jobs/slurm-%j.out" \
     "$source_repo/deploy/lambda/train.slurm" "$source_repo" "$root" "$mode" "$run_name" \
     "$task" "$seed" "$url" "$model" "$workers" "$timeout" "$horizon_cap" \
-    "$online_chunks" "$eval_episodes" "$warmup_steps" "$rubric_path" "$reward_synthesis" "$swanlab_mode" "$shaping_alpha"); then
+    "$online_chunks" "$eval_episodes" "$warmup_steps" "$rubric_path" "$reward_synthesis" "$swanlab_mode" "$shaping_alpha" \
+    "$success_buffer_ratio"); then
     if [[ $mode == new ]]; then
         if [[ -n $rubric_path ]]; then
             rm -f -- "$archive" "$run_dir/rubric_source.txt"

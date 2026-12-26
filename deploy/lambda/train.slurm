@@ -20,9 +20,10 @@ rubric_path=${15}
 reward_synthesis=${16:-additive}
 swanlab_mode=${17:-offline}
 shaping_alpha=${18:-1}
+success_buffer_ratio=${19:-0.20}
 case "$reward_synthesis" in
-    additive|shifted_pbrs) ;;
-    *) printf 'Choose --reward_synthesis additive or shifted_pbrs.\n' >&2; exit 2 ;;
+    additive|shifted_pbrs|progress_only) ;;
+    *) printf 'Choose --reward_synthesis additive, shifted_pbrs or progress_only.\n' >&2; exit 2 ;;
 esac
 case "$swanlab_mode" in
     offline|cloud) ;;
@@ -32,6 +33,20 @@ if [[ ! $shaping_alpha =~ ^[0-9]+(\.[0-9]+)?$ || ! $shaping_alpha =~ [1-9] ]]; t
     printf 'Set a positive finite --reward_shaping_alpha.\n' >&2
     exit 2
 fi
+# Accept decimal ratios in [0, 1] without rounding tiny nonzero values to zero.
+if [[ ! $success_buffer_ratio =~ ^(0+(\.[0-9]+)?|0*1(\.0+)?)$ ]]; then
+    printf 'Set --success_buffer_ratio to a decimal in [0, 1].\n' >&2
+    exit 2
+fi
+if [[ $reward_synthesis == progress_only && $success_buffer_ratio =~ [1-9] ]]; then
+    printf -- '--reward_synthesis progress_only requires --success_buffer_ratio 0.\n' >&2
+    exit 2
+fi
+if [[ $reward_synthesis == progress_only ]] && ! awk -v a="$shaping_alpha" 'BEGIN { exit !(a + 0 == 1) }'; then
+    printf -- '--reward_shaping_alpha requires --reward_synthesis shifted_pbrs.\n' >&2
+    exit 2
+fi
+
 runtime=/share/ml/zhangguoxi/startlux
 job_dir=$root/jobs/${SLURM_JOB_ID:?}
 run_dir=$root/runs/$run_name
@@ -161,7 +176,7 @@ command=(
     --discount 0.999 --multi_grad_step 1 --resize_image 100 --action_dim 7
     --action_magnitude 1.0 --hidden_dims 512 --encoder_type small --residual_alpha 0.1
     --use_zero_residual_initially 1 --use_huber_loss 0 --bc_reg_coeff 0.0 --bc_on_success_only 1
-    --success_buffer_ratio 0.20 --success_buffer_min_size 20 --predict_a_exec 0
+    --success_buffer_ratio "$success_buffer_ratio" --success_buffer_min_size 20 --predict_a_exec 0
     --midas_num_samples 16 --midas_num_elites 8 --midas_num_grad_steps 30
     --midas_step_size 0.001 --midas_use_trust_region 0 --tau 0.05
     --use_vlm_embedding 1 --vlm_embedding_dim 1024 --actor_pop_base_actions 0
@@ -179,7 +194,7 @@ if [[ -n $rubric_path ]]; then
 fi
 if [[ $reward_synthesis != additive ]]; then
     command+=(--reward_synthesis "$reward_synthesis")
-    if awk -v a="$shaping_alpha" 'BEGIN { exit !(a + 0 != 1) }'; then
+    if [[ $reward_synthesis == shifted_pbrs ]] && awk -v a="$shaping_alpha" 'BEGIN { exit !(a + 0 != 1) }'; then
         command+=(--reward_shaping_alpha "$shaping_alpha")
     fi
 fi

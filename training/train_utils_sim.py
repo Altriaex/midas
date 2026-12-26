@@ -49,6 +49,7 @@ from training.reward_synthesis import (
     REWARD_SYNTHESIS_ADDITIVE,
     SHIFTED_PBRS_ALPHA,
     synthesize_chunk_rewards,
+    uses_simulator_termination,
 )
 
 
@@ -703,6 +704,7 @@ def trajwise_alternating_training_loop_residual(
                         "instruction": histories[worker].task,
                         "worker": worker,
                         "success": traj["is_success"],
+                        "ever_success": traj["ever_success"],
                         "env_return": traj["episode_return"],
                         "training_return": float(traj["rewards"].sum()),
                         "replay_range": [online_start, online_end],
@@ -862,7 +864,9 @@ def trajwise_alternating_training_loop_residual(
                         if collecting:
                             replay_metrics.update({
                                 'episode_return (exploration)': np.mean([traj['episode_return'] for traj in trajectories]),
-                                'is_success (exploration)': np.mean([traj['is_success'] for traj in trajectories]),
+                                'is_success (exploration)': np.mean([
+                                    traj.get('ever_success', traj['is_success']) for traj in trajectories
+                                ]),
                             })
                         wandb_logger.log(replay_metrics, i)
 
@@ -1077,8 +1081,14 @@ def collect_robocasa_vector_batch(
     reward_batch = next(reward_client.batches) if reward_client is not None else None
     print(f"[Vector RoboCasa] initial episodes={[info.get('episode_id') for info in reset_info]} "
           f"reset_seconds={reset_seconds:.6f}")
+    terminate_on_success = uses_simulator_termination(
+        variant.get("reward_synthesis", REWARD_SYNTHESIS_ADDITIVE)
+    )
     trajectories = [
-        dict(observations=[], actions=[], base_actions=[], episode_return=0.0, env_steps=0, is_success=False)
+        dict(
+            observations=[], actions=[], base_actions=[], episode_return=0.0, env_steps=0,
+            is_success=False, ever_success=False,
+        )
         for _ in range(count)
     ]
     query_freq = variant.query_freq
@@ -1166,8 +1176,14 @@ def collect_robocasa_vector_batch(
             observations[j] = observation
             traj["episode_return"] += float(reward)
             traj["env_steps"] += 1
-            traj["is_success"] = bool(info.get("success", False))
-            finished = term or trunc or traj["is_success"]
+            # Keep observed success separate from the training label and stopping rule.
+            step_success = bool(info.get("success", False))
+            traj["ever_success"] = traj["ever_success"] or step_success
+            if terminate_on_success:
+                traj["is_success"] = step_success
+                finished = term or trunc or step_success
+            else:
+                finished = term or trunc
             if not finished:
                 remaining.append(j)
             if reward_client is None or not (chunk_end or finished):
@@ -1211,7 +1227,13 @@ def collect_robocasa_vector_batch(
         traj["observations"].append(_robocasa_chunk_observation(
             variant, observations[j], final_base_chunks[j], final_embeddings[j]
         ))
-        traj["rewards"], traj["masks"] = _sparse_chunk_rewards(len(traj["actions"]), traj["is_success"])
+        if terminate_on_success:
+            traj["rewards"], traj["masks"] = _sparse_chunk_rewards(len(traj["actions"]), traj["is_success"])
+        else:
+            # Keep [block] rewards neutral until scoring and bootstrap every real next observation.
+            query_steps = len(traj["actions"])
+            traj["rewards"] = np.zeros(query_steps, dtype=np.float64)
+            traj["masks"] = np.ones(query_steps, dtype=np.float64)
     steps = sum(traj["env_steps"] for traj in trajectories)
     chunks = sum(len(traj["rewards"]) for traj in trajectories)
     print(f"[Vector RoboCasa] trajectories={count} env_steps={steps} chunks={chunks} "

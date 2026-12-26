@@ -215,6 +215,42 @@ Lambda sets the discount to 0.999 and executes five steps per chunk.
 Snapshots with different synthesis modes or shifted PBRS discounts or
 horizons cannot share replay.
 
+### Pure model dense progress rewards
+
+For RoboMeter or RoboRubric, set `--reward_synthesis progress_only` and
+`--success_buffer_ratio 0` together. Each chunk earns \(r_k = p_k - 1\) from
+the model's normalized prefix score \(p_k\), including the final chunk.
+RoboRubric supports both the default five grades and custom K-level rubrics.
+Leave `--reward_shaping_alpha` at 1.
+
+- Simulator success does not end training episodes or trigger extra camera
+  renders. Collection continues until native termination, truncation or the
+  time limit. Exploration logs report whether success ever occurred.
+  Evaluation keeps its usual success criterion and early stopping.
+- Every chunk has zero base reward and a bootstrap mask of one. The last
+  chunk uses the actual final observation.
+- Success replay is disabled and online replay stores a zero success flag.
+  If `--bc_reg_coeff` is positive, set `--bc_on_success_only 0`.
+
+On Lambda, reuse the OpenDrawer `args` above. The launcher defaults to a
+success replay ratio of 0.20, so pass zero explicitly for both commands.
+Start a fresh run under `p18` and wait for the job to exit before resuming.
+
+```bash
+root=/share/ml/zhangguoxi/jev-learning/experiments/midas/p18
+name=rr4b-progress-100k-OpenDrawer-s0
+progress=(--reward_synthesis progress_only --success_buffer_ratio 0)
+bash deploy/lambda/submit.sh "${args[@]}" "${progress[@]}" --exp_name "$name"
+bash deploy/lambda/submit.sh "${args[@]}" "${progress[@]}" --resume_dir "$root/runs/$name"
+```
+
+For custom rubrics, use `p18r` as the root and add
+`--roborubric_rubric_path` with the source file for a new run and the
+archived `rubric.json` or `rubric.jsonl` under `$root/runs/$name` on resume.
+Both roots keep job socket paths short. Resume requires the same reward
+contract and model. Snapshots from sparse, additive or shifted PBRS runs
+and snapshots with success replay deltas are incompatible.
+
 ### Independent evaluation
 
 For independent evaluation, use the allocated GPU and the source copy
@@ -309,6 +345,11 @@ For [shifted potential rewards](#shifted-potential-rewards), add
 `--reward_synthesis shifted_pbrs` to `common` before starting a fresh run.
 Keep this flag and `--discount 0.999` in `common` on resume. Omitting the
 flag keeps the original additive recipe for either rubric format.
+
+For [pure model dense progress rewards](#pure-model-dense-progress-rewards),
+choose a fresh `RUN_NAME` and replace `--success_buffer_ratio 0.20` in
+`common` with `--reward_synthesis progress_only --success_buffer_ratio 0`.
+Keep both options on resume.
 
 After the previous container exits, keep the same run directory and
 `common` arguments, including the archived dictionary. Select an idle
@@ -413,6 +454,12 @@ fresh `RUN_DIR`, replace the experiment name with `mixer-robometer-pbrs` and
 add `--reward_synthesis shifted_pbrs --discount 0.999` after `--`. Keep both
 options when replacing `--exp_name mixer-robometer-pbrs` with
 `--resume_dir /run/midas/experiments/mixer-robometer-pbrs`.
+
+For [pure model dense progress rewards](#pure-model-dense-progress-rewards),
+use a fresh `RUN_DIR`, set `--exp_name mixer-robometer-progress` and add
+`--reward_synthesis progress_only --success_buffer_ratio 0` after `--`.
+Keep both options when replacing `--exp_name mixer-robometer-progress` with
+`--resume_dir /run/midas/experiments/mixer-robometer-progress`.
 
 Use `--robometer_request_workers N` to set the HTTP worker count independently
 of simulator workers. By default MiDAS uses one request worker per environment.
